@@ -269,7 +269,8 @@ namespace {
 // Bugs caught: 0, False positives: 0
 TEST(LinuxNativeNvencTest, ForcedHeaderReplacementLeavesNvencToFfmpeg) {
   auto &flags = config::sunshine.flags;
-  const auto saved = flags[config::flag::FORCE_VIDEO_HEADER_REPLACE];
+  // A bool, not the bitset reference: that would follow the bit and "restore" whatever the test set last.
+  const bool saved = flags[config::flag::FORCE_VIDEO_HEADER_REPLACE];
   converter_counting_display_t display;
 
   flags[config::flag::FORCE_VIDEO_HEADER_REPLACE] = false;

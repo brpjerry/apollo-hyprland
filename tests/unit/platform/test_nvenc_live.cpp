@@ -19,6 +19,8 @@
   #include <cstring>
   #include <ffnvcodec/dynlink_loader.h>
   #include <functional>
+  #include <src/config.h>
+  #include <src/display_device.h>
   #include <src/nvenc/nvenc_encoder.h>
   #include <src/platform/common.h>
   #include <src/platform/linux/graphics.h>
@@ -36,6 +38,7 @@ extern "C" {
 namespace platf {
   std::vector<std::string> ext_display_names();
   std::shared_ptr<display_t> wl_display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config);
+  bool wl_capture_supported();
 }  // namespace platf
 
 namespace {
@@ -132,7 +135,13 @@ namespace {
     NV_ENC_CAPS_PARAM param {.version = NV_ENC_CAPS_PARAM_VER};
     param.capsToQuery = cap;
     int value = 0;
-    return api.nvEncGetEncodeCaps(session, codec, &param, &value) == NV_ENC_SUCCESS ? value : 0;
+    const auto status = api.nvEncGetEncodeCaps(session, codec, &param, &value);
+    if (status == NV_ENC_ERR_UNSUPPORTED_PARAM) {
+      return 0;
+    }
+    // Any other error would turn into "the GPU can't" and silently skip cases.
+    EXPECT_EQ(status, NV_ENC_SUCCESS) << "nvEncGetEncodeCaps() for capability " << cap;
+    return status == NV_ENC_SUCCESS ? value : 0;
   }
 
   /**
@@ -158,9 +167,13 @@ namespace {
         if (nv->NvEncodeAPICreateInstance(&api) == NV_ENC_SUCCESS && api.nvEncOpenEncodeSessionEx(&params, &session) == NV_ENC_SUCCESS) {
           caps.available = true;
           std::uint32_t guid_count = 0;
-          api.nvEncGetEncodeGUIDCount(session, &guid_count);
-          std::vector<GUID> guids(guid_count);
-          api.nvEncGetEncodeGUIDs(session, guids.data(), guid_count, &guid_count);
+          const auto count_status = api.nvEncGetEncodeGUIDCount(session, &guid_count);
+          EXPECT_EQ(count_status, NV_ENC_SUCCESS) << "nvEncGetEncodeGUIDCount()";
+          std::vector<GUID> guids(count_status == NV_ENC_SUCCESS ? guid_count : 0);
+          if (!guids.empty()) {
+            EXPECT_EQ(api.nvEncGetEncodeGUIDs(session, guids.data(), guid_count, &guid_count), NV_ENC_SUCCESS) << "nvEncGetEncodeGUIDs()";
+            guids.resize(guid_count);
+          }
           const std::array<GUID, 3> codecs {NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID, NV_ENC_CODEC_AV1_GUID};
           for (std::size_t x = 0; x < codecs.size(); ++x) {
             caps.codec[x] = std::ranges::any_of(guids, [&](const GUID &guid) {
@@ -440,10 +453,13 @@ TEST_F(SystemMemoryCaptureLiveTest, DummyFramesAreBlack) {
   config.height = 480;
   config.framerate = 60;
   // The encoder sends a dummy frame before the first capture (and for input-only sessions).
-  const std::array<std::shared_ptr<platf::display_t>, 2> displays {
+  std::vector<std::shared_ptr<platf::display_t>> displays {
     wl::make_ext_display(platf::mem_type_e::cuda, output->name, config, {.system_memory = true}),
-    platf::wl_display(platf::mem_type_e::system, output->name, config),
   };
+  // The fixture only requires ext-image-copy-capture.
+  if (platf::wl_capture_supported()) {
+    displays.push_back(platf::wl_display(platf::mem_type_e::system, output->name, config));
+  }
   for (const auto &disp : displays) {
     ASSERT_TRUE(disp);
     auto img = disp->alloc_img();
@@ -481,10 +497,16 @@ TEST_F(NvencProbeLiveTest, AdvertisesWhatTheGpuSupports) {
     EXPECT_EQ(video::last_encoder_probe_supported_yuv444_for_codec[x], caps.yuv444[x]) << codec.name;
     every_codec_invalidates = every_codec_invalidates && caps.invalidation[x];
   }
-  // HDR profiles also need a display that can deliver HDR (display_t::hdr_supported()), so only check the GPU's part.
-  if (video::nvenc.hevc[video::encoder_t::DYNAMIC_RANGE]) {
-    EXPECT_TRUE(caps.ten_bit[1]);
-  }
+  // Main10 also needs a display that can deliver HDR (display_t::hdr_supported() of the probed output).
+  video::config_t hdr_config {};
+  hdr_config.width = 1920;
+  hdr_config.height = 1080;
+  hdr_config.framerate = 60;
+  hdr_config.videoFormat = 1;
+  hdr_config.dynamicRange = 1;
+  const auto display = platf::display(platf::mem_type_e::cuda, display_device::map_output_name(config::video.output_name), hdr_config);
+  ASSERT_TRUE(display);
+  EXPECT_EQ(video::last_encoder_probe_supported_dynamic_range_for_codec[1], caps.ten_bit[1] && display->hdr_supported());
   // Advertised only when every offered codec can do it; otherwise each request would cost an IDR frame.
   EXPECT_EQ(video::last_encoder_probe_supported_ref_frames_invalidation, every_codec_invalidates);
   video::reset_encoder_probe_results();
