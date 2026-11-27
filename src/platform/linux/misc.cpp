@@ -16,6 +16,7 @@
 #include <array>
 #include <cerrno>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -72,6 +73,7 @@
 #include "src/globals.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
+#include "src/platform/display_selection.h"
 #include "src/platform/permissions.h"
 #include "vaapi.h"
 
@@ -620,10 +622,10 @@ namespace platf {
     /**
      * @brief Find a program in the PATH of the environment it will run with, as exec in the child would.
      *
-     * A relative PATH entry (`bin`, `.`, or an empty one) is relative to the child's working directory. Without a
-     * PATH, command::default_search_path is searched. Boost's own default list is not used: it reads this process's
-     * environment through a std::locale("") on POSIX, which throws when an LC_* variable names a locale that is not
-     * installed.
+     * A relative PATH entry (`bin`, `.`, or an empty one) is relative to the child's working directory, and the
+     * result is then absolute. Without a PATH, command::default_search_path is searched. Boost's own default list is
+     * not used: it reads this process's environment through a std::locale("") on POSIX, which throws when an LC_*
+     * variable names a locale that is not installed.
      * @param name The program name, without a directory.
      * @param env The child's environment.
      * @param working_dir The directory the child starts in.
@@ -638,10 +640,15 @@ namespace platf {
           entries.emplace_back(dir.begin(), dir.end());
         }
       }
+      // Absolute, so the program found is not looked up again from the working directory once the child is in it
+      // (a relative working directory is relative to Apollo's).
+      std::error_code ec;
+      const auto absolute = std::filesystem::absolute(working_dir.string(), ec);
+      const boost::filesystem::path base {ec ? working_dir.string() : absolute.string()};
       std::vector<boost::filesystem::path> dirs;
       for (const auto &entry : entries) {
         const boost::filesystem::path dir {entry.empty() ? "." : entry};
-        dirs.push_back(dir.is_absolute() ? dir : working_dir / dir);
+        dirs.push_back(dir.is_absolute() ? dir : base / dir);
       }
       return bp::search_path(name, dirs);
     }
@@ -856,15 +863,17 @@ namespace platf {
         BOOST_LOG(debug) << "Could not resolve the stream output; not checking DPMS"sv;
         return;
       }
+      // Another backend (KMS, NvFBC) takes a number for an index into its own list, in its own order, even when an
+      // output happens to be called that: which output it means is not known here.
+      if (platf::parse_display_index(output) && !capture_indexes_wayland_outputs()) {
+        BOOST_LOG(debug) << "Output ["sv << output << "] is an index into the capture backend's outputs; not checking DPMS"sv;
+        return;
+      }
       auto ipc = hyprland::ipc_t::connect();
       if (!ipc) {
         return;
       }
       hyprland::wake_output(*ipc, output, []() {
-        // Another backend (KMS, NvFBC) indexes its own list, in another order: only names are known to match then.
-        if (!capture_indexes_wayland_outputs()) {
-          return std::vector<std::string> {};
-        }
         wl::display_t display;
         wl::interface_t interface;
         if (display.init() || !wl::enumerate_outputs(display, interface)) {

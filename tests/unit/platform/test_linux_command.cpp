@@ -292,9 +292,11 @@ TEST(LinuxCommandTest, RelativePathEntriesAreRelativeToTheWorkingDirectory) {
   auto work = tools.tmp.path / "game";
   fs::create_directories(work / "bin");
   write_script(work / "bin" / "start-game", "exit 6\n");
-  EXPECT_EQ(tools.run(false, "start-game", work.string(), {{"PATH", "bin:/usr/bin"}}), 6);
-  // Not found from Apollo's directory.
-  EXPECT_EQ(tools.run(false, "start-game", "/", {{"PATH", "bin:/usr/bin"}}), -1);
+  EXPECT_EQ(tools.run(false, "start-game", work.string(), {{"PATH", "bin"}}), 6);
+  // Only the game's bin directory has it.
+  EXPECT_EQ(tools.run(false, "start-game", tools.tmp.path.string(), {{"PATH", "bin"}}), -1);
+  // A relative working directory is relative to Apollo's; the program is not looked up again from inside it.
+  EXPECT_EQ(tools.run(false, "start-game", fs::relative(work).string(), {{"PATH", "bin"}}), 6);
 }
 
 // Bugs caught: 0, False positives: 0
@@ -306,14 +308,14 @@ TEST(LinuxCommandTest, TerminalIsFoundInTheChildsEnvironment) {
   const std::string record = "{ echo \"$0\"; for a in \"$@\"; do echo \"[$a]\"; done; } >> '" + tools.log.string() + "'\n";
   write_script(child_bin / "foot", record + "exec \"$@\"\n");
   write_script(child_bin / "sudo", record + "[ \"$1\" = -- ] && shift\nexec \"$@\"\n");
-  EXPECT_EQ(tools.run(true, "/bin/sh -c 'exit 0'", "/", {{"PATH", child_bin.string() + ":/usr/bin:/bin"}, {"TERMINAL", ""}}), 0);
+  EXPECT_EQ(tools.run(true, "/bin/sh -c 'exit 0'", "/", {{"PATH", child_bin.string()}, {"TERMINAL", ""}}), 0);
   auto log = read_file(tools.log);
   EXPECT_TRUE(log.starts_with((child_bin / "foot").string() + "\n[sudo]\n[--]\n")) << log;
 
   // TERMINAL comes from the app's environment too.
   fs::remove(tools.log);
   write_script(child_bin / "myterm", record + "shift\nexec \"$@\"\n");
-  EXPECT_EQ(tools.run(true, "/bin/sh -c 'exit 0'", "/", {{"PATH", child_bin.string() + ":/usr/bin:/bin"}, {"TERMINAL", "myterm"}}), 0);
+  EXPECT_EQ(tools.run(true, "/bin/sh -c 'exit 0'", "/", {{"PATH", child_bin.string()}, {"TERMINAL", "myterm"}}), 0);
   log = read_file(tools.log);
   EXPECT_TRUE(log.starts_with((child_bin / "myterm").string() + "\n[-e]\n[sudo]\n")) << log;
 }
