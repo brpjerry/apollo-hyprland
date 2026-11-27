@@ -856,8 +856,10 @@ namespace video {
    * @details A codec that did not pass its probe publishes no capabilities.
    *
    * @param encoder Encoder whose probed codec capabilities should be published.
+   * @param legacy_codecs_offered MPEG-2 or H.263+ is offered too (by FFmpeg encoders, which can't invalidate reference
+   *        frames).
    */
-  void record_encoder_probe_results(const encoder_t &encoder);
+  void record_encoder_probe_results(const encoder_t &encoder, bool legacy_codecs_offered = false);
 
   /**
    * @brief Capture and encode video for a streaming session.

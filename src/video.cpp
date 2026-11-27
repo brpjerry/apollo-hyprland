@@ -3891,10 +3891,11 @@ namespace video {
     last_encoder_probe_supported_dynamic_range_yuv444_for_codec = {};
   }
 
-  void record_encoder_probe_results(const encoder_t &encoder) {
+  void record_encoder_probe_results(const encoder_t &encoder, bool legacy_codecs_offered) {
     probed_codec_modes().h264 = encoder.h264[encoder_t::PASSED];
     // One bit for the whole stream: only when every codec that may be offered can do it, as the driver reported.
-    last_encoder_probe_supported_ref_frames_invalidation = (encoder.flags & REF_FRAMES_INVALIDATION) &&
+    // MPEG-2 and H.263+ come from FFmpeg encoders, which answer an invalidation request with an IDR frame.
+    last_encoder_probe_supported_ref_frames_invalidation = (encoder.flags & REF_FRAMES_INVALIDATION) && !legacy_codecs_offered &&
                                                            std::ranges::all_of(std::array {&encoder.h264, &encoder.hevc, &encoder.av1}, [](const auto *codec) {
                                                              return !(*codec)[encoder_t::PASSED] || (*codec)[encoder_t::REF_FRAME_INVALIDATION];
                                                            });
@@ -4142,7 +4143,7 @@ namespace video {
     if (chosen_encoder) {
       auto &encoder = *chosen_encoder;
 
-      record_encoder_probe_results(encoder);
+      record_encoder_probe_results(encoder, codec_encoders[format_mpeg2] || codec_encoders[format_h263p]);
 
       BOOST_LOG(debug) << "------  h264 ------"sv;
       for (int x = 0; x < encoder_t::MAX_FLAGS; ++x) {

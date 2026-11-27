@@ -358,6 +358,11 @@ TEST_F(EncoderProbeResultsTest, ReferenceFrameInvalidationNeedsTheDriverForEvery
   video::record_encoder_probe_results(encoder);
   EXPECT_FALSE(video::last_encoder_probe_supported_ref_frames_invalidation);
 
+  // An offered MPEG-2 or H.263+ stream comes from an FFmpeg encoder, and the bit covers every codec.
+  encoder.hevc[video::encoder_t::REF_FRAME_INVALIDATION] = true;
+  video::record_encoder_probe_results(encoder, true);
+  EXPECT_FALSE(video::last_encoder_probe_supported_ref_frames_invalidation);
+
   // Encoders without invalidation never advertise it.
   video::encoder_t ffmpeg {"ffmpeg"sv, {}, {}, {}, {}, {}, {}, 0};
   ffmpeg.h264[video::encoder_t::PASSED] = true;
