@@ -11,8 +11,8 @@
 // standard includes
 #include <atomic>
 #include <chrono>
-#include <cstdint>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <filesystem>
 #include <functional>
@@ -20,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -158,6 +159,12 @@ namespace hyprland {
     void cleanup_stale(bool only_if_pending = false);
 
     /**
+     * @brief Have the backend's worker thread run cleanup_stale(true) soon, without waiting for it. Requests made
+     *        before it runs are coalesced.
+     */
+    void request_pending_cleanup();
+
+    /**
      * @brief Create (or reuse) the output for an identity and give it a mode.
      *
      * The remembered settings for the output (scale, transform, bit depth, position) are applied with the mode;
@@ -276,7 +283,8 @@ namespace hyprland {
     bool remove_output_locked(const std::string &name);
     /// The end of remove() for an owned output, given what the monitor list says about it (nullptr: not listed).
     bool finish_remove_locked(const std::string &name, const monitor_info_t *current);
-    void cleanup_stale_locked();
+    /// Remove orphans (unless `only_if_pending`), then finish ended sessions.
+    void cleanup_stale_locked(bool only_if_pending = false);
     /// Wait until more than `seen` monitoraddedv2 (added) or monitorremovedv2 events arrived for `name`.
     /// Falls back to polling `j/monitors` while the event socket is disconnected.
     bool wait_for_output_event_locked(const std::string &name, bool added, std::uint64_t seen);
@@ -312,6 +320,7 @@ namespace hyprland {
     std::unique_ptr<ipc_t> ipc_;
     std::unique_ptr<event_listener_t> listener_;
     std::map<std::string, owned_t> owned_;
+    std::set<std::string> pending_owner_releases_;  ///< Owner files release_owner_file() could not lock to remove.
     std::map<std::string, emitted_fields_t> emitted_;  ///< Kept after removal; see emitted_fields_t.
     display_settings_store_t store_;
     std::atomic<platf::vdisplay::status_e> status_ {platf::vdisplay::status_e::unknown};  ///< Written under mutex_, read without.
@@ -322,6 +331,7 @@ namespace hyprland {
     std::map<std::string, std::uint64_t> added_;  ///< monitoraddedv2 events seen per output name.
     std::map<std::string, std::uint64_t> removed_;  ///< monitorremovedv2 events seen per output name.
     bool reload_pending_ = false;
+    bool cleanup_requested_ = false;  ///< request_pending_cleanup() was called; for the worker thread.
     std::deque<std::string> opened_windows_;  ///< Addresses from openwindow events, for the worker thread.
     bool stopping_ = false;
     std::thread reapply_thread_;

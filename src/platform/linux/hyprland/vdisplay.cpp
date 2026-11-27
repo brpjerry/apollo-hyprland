@@ -294,8 +294,25 @@ namespace hyprland {
     return status_;
   }
 
+  void vdisplay_t::request_pending_cleanup() {
+    {
+      std::lock_guard lock {events_mutex_};
+      if (cleanup_requested_) {
+        return;
+      }
+      cleanup_requested_ = true;
+    }
+    events_cv_.notify_all();
+  }
+
   void vdisplay_t::cleanup_stale(bool only_if_pending) {
     std::lock_guard lock {mutex_};
+    // Owner files whose release could not take the state lock: they would reserve their names until exit.
+    for (const auto &name : std::exchange(pending_owner_releases_, {})) {
+      if (!owned_.contains(name)) {
+        release_owner_file(name);
+      }
+    }
     if (only_if_pending && std::ranges::none_of(owned_, [](const auto &entry) {
           return entry.second.ended;
         })) {
@@ -304,7 +321,7 @@ namespace hyprland {
     if (!ensure_connected_locked()) {
       return;
     }
-    cleanup_stale_locked();
+    cleanup_stale_locked(only_if_pending);
   }
 
   std::string vdisplay_t::create(const uuid_util::uuid_t &identity, const std::string &client_name, const mode_t &mode) {
@@ -779,21 +796,30 @@ namespace hyprland {
   void vdisplay_t::reapply_loop() {
     while (true) {
       bool reload = false;
+      bool cleanup = false;
       std::vector<std::string> windows;
       {
         std::unique_lock lock {events_mutex_};
         events_cv_.wait(lock, [this]() {
-          return reload_pending_ || !opened_windows_.empty() || stopping_;
+          return cleanup_requested_ || reload_pending_ || !opened_windows_.empty() || stopping_;
         });
         if (stopping_) {
           return;
         }
+        cleanup = std::exchange(cleanup_requested_, false);
         reload = std::exchange(reload_pending_, false);
         windows.assign(opened_windows_.begin(), opened_windows_.end());
         opened_windows_.clear();
       }
 
       // events_mutex_ is released before taking mutex_: an operation holding mutex_ may be waiting on events.
+      if (cleanup) {
+        // Takes mutex_ itself, and checks again what is still pending.
+        cleanup_stale(true);
+        if (!reload && windows.empty()) {
+          continue;
+        }
+      }
       std::lock_guard lock {mutex_};
       if (!ipc_) {
         continue;
@@ -977,19 +1003,23 @@ namespace hyprland {
     return true;
   }
 
-  void vdisplay_t::cleanup_stale_locked() {
+  void vdisplay_t::cleanup_stale_locked(bool only_if_pending) {
     auto monitors = monitors_locked();
     if (!monitors) {
       return;
     }
     for (const auto &m : *monitors) {
+      if (only_if_pending) {
+        break;  // only this process's ended sessions
+      }
       if (!is_vdisplay_output_name(m.name) || owned_.contains(m.name)) {
         continue;
       }
-      // Under the lock, so an instance claiming the name meanwhile is seen as its owner.
+      // Under the lock, so an instance claiming the name meanwhile is seen as its owner. Without it, no orphan is
+      // touched; this process's ended sessions below still are.
       file_lock_t lock {owner_lock_path()};
       if (!lock.acquired()) {
-        return;
+        break;
       }
       if (auto owner = read_owner(m.name); owner && other_owner_alive(*owner)) {
         BOOST_LOG(info) << "Hyprland virtual display: leaving "sv << m.name << " alone, it belongs to running process "sv << owner->pid;
@@ -1061,6 +1091,11 @@ namespace hyprland {
     std::error_code ec;
     std::filesystem::create_directories(options_.state_dir, ec);
     std::ofstream out {options_.state_dir / name, std::ios::trunc};
+    if (!out) {
+      // Not opened, so not truncated either: whatever is there (another instance's claim?) stays.
+      BOOST_LOG(error) << "Hyprland virtual display: cannot open "sv << (options_.state_dir / name).string();
+      return false;
+    }
     out << ::getpid();
     if (const auto start = process_start_time(::getpid())) {
       out << ' ' << *start;
@@ -1068,7 +1103,9 @@ namespace hyprland {
     out << '\n';
     out.close();
     if (!out) {
+      // Truncated by this writer: a partial record is worse than none.
       BOOST_LOG(error) << "Hyprland virtual display: cannot write "sv << (options_.state_dir / name).string();
+      remove_owner_file(name);
       return false;
     }
     return true;
@@ -1095,11 +1132,7 @@ namespace hyprland {
       BOOST_LOG(error) << "Hyprland virtual display: "sv << name << " belongs to running process "sv << owner->pid;
       return false;
     }
-    if (!write_owner_file(name)) {
-      remove_owner_file(name);
-      return false;
-    }
-    return true;
+    return write_owner_file(name);
   }
 
   void vdisplay_t::release_owner_file(const std::string &name) {
@@ -1108,6 +1141,8 @@ namespace hyprland {
     }
     file_lock_t lock {owner_lock_path()};
     if (!lock.acquired()) {
+      // Retried by the next cleanup_stale(), unless this process uses the name again by then.
+      pending_owner_releases_.insert(name);
       return;
     }
     if (auto owner = read_owner(name); owner && owner->pid == ::getpid()) {
@@ -1171,9 +1206,12 @@ namespace platf::vdisplay {
   }
 
   void cleanup_stale(bool only_if_pending) {
-    // A pending removal is retried whatever the status says: the backend reconnects first.
-    if (only_if_pending || backend().status() == status_e::ok) {
-      backend().cleanup_stale(only_if_pending);
+    if (only_if_pending) {
+      // On the backend's worker thread: a cached app list must not wait for a Hyprland that does not answer. The
+      // retry reconnects first, whatever the status says.
+      backend().request_pending_cleanup();
+    } else if (backend().status() == status_e::ok) {
+      backend().cleanup_stale();
     }
   }
 

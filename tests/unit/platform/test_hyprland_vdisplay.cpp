@@ -902,6 +902,63 @@ TEST(HyprlandVdisplayTest, PendingOnlyCleanupRetriesEndedSessionsAndNothingElse)
   vd.cleanup_stale(true);
   EXPECT_FALSE(hypr.monitor(client_output));
   EXPECT_TRUE(vd.owned_outputs().empty());
+  // The orphan is a full cleanup's to remove.
+  EXPECT_TRUE(hypr.monitor("APOLLO-deadbeef"));
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(HyprlandVdisplayTest, RequestedPendingCleanupRunsOnTheWorker) {
+  // A cached app list only asks; the retry, which may wait for Hyprland, happens on the backend's own thread.
+  fake_hyprland_t hypr;
+  hyprland::vdisplay_t vd {hypr.options()};
+  ASSERT_EQ(vd.init(), status_e::ok);
+  hypr.wait_for_listener();
+  ASSERT_EQ(vd.create(client_identity(), "Living Room", {1280, 720, 60000}), client_output);
+  hypr.fail_removes = 1;
+  EXPECT_FALSE(vd.remove(client_identity()));
+
+  vd.request_pending_cleanup();
+  EXPECT_TRUE(eventually([&]() {
+    return !hypr.monitor(client_output);
+  }));
+  EXPECT_TRUE(eventually([&]() {
+    return vd.owned_outputs().empty();
+  }));
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(HyprlandVdisplayTest, OwnerFileWhoseReleaseCouldNotLockIsReleasedLater) {
+  fake_hyprland_t hypr;
+  hyprland::vdisplay_t vd {hypr.options()};
+  ASSERT_EQ(vd.init(), status_e::ok);
+  hypr.wait_for_listener();
+  ASSERT_EQ(vd.create(client_identity(), "Living Room", {1280, 720, 60000}), client_output);
+
+  // The state lock cannot be opened while the display goes: its claim would keep the name taken until exit.
+  const auto lock = hypr.state_dir() / ".lock";
+  fs::permissions(lock, fs::perms::none);
+  EXPECT_TRUE(vd.remove(client_identity()));
+  EXPECT_EQ(owner_pid(hypr.state_dir() / client_output), ::getpid());
+
+  fs::permissions(lock, fs::perms::owner_read | fs::perms::owner_write);
+  vd.cleanup_stale(true);
+  EXPECT_FALSE(fs::exists(hypr.state_dir() / client_output));
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(HyprlandVdisplayTest, ClaimThatCannotOpenTheOwnerFileLeavesIt) {
+  // An owner file this process can neither read nor write may be another instance's live claim.
+  fake_hyprland_t hypr;
+  hyprland::vdisplay_t vd {hypr.options()};
+  ASSERT_EQ(vd.init(), status_e::ok);
+  hypr.wait_for_listener();
+  const auto owner_file = hypr.state_dir() / client_output;
+  write_owner(hypr.state_dir(), client_output, ::getppid());
+  fs::permissions(owner_file, fs::perms::none);
+  EXPECT_EQ(vd.create(client_identity(), "Living Room", {1280, 720, 60000}), "");
+  EXPECT_EQ(hypr.count_requests("/output create"), 0u);
+  EXPECT_TRUE(fs::exists(owner_file));
+  fs::permissions(owner_file, fs::perms::owner_read | fs::perms::owner_write);
 }
 
 // Bugs caught: 0, False positives: 0

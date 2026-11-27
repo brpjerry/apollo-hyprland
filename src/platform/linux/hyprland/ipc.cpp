@@ -245,14 +245,16 @@ namespace hyprland {
       }
       const auto lock = (instance_dir / "hyprland.lock").string();
       errno = 0;
-      if (fd_t probe {connect_unix(socket_path, probe_timeout)}; probe.get() < 0 && (errno == ECONNREFUSED || errno == ENOENT)) {
+      const bool connected = fd_t {connect_unix(socket_path, probe_timeout)}.get() >= 0;
+      const int probe_error = connected ? 0 : errno;
+      if (probe_error == ECONNREFUSED || probe_error == ENOENT) {
         BOOST_LOG(debug) << "Hyprland: "sv << lock << " names live PID "sv << pid << ", but nothing listens on "sv << socket_path.string()
                          << "; a crashed instance"sv;
         return false;
       }
-      BOOST_LOG(warning) << "Hyprland: "sv << lock << " names live PID "sv << pid << " and "sv << socket_path.string()
-                         << " accepts connections: counting it as a running Hyprland. If it crashed, check which program has "sv
-                         << "that PID before removing the instance directory."sv;
+      BOOST_LOG(warning) << "Hyprland: "sv << lock << " names live PID "sv << pid << ", and connecting to "sv << socket_path.string()
+                         << " was not refused ("sv << (connected ? "connected" : std::strerror(probe_error)) << "): treating it as a running Hyprland. "sv
+                         << "If it crashed, check which program has that PID before removing the instance directory."sv;
       return true;
     }
 
