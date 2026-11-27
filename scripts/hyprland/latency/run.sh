@@ -13,8 +13,8 @@
 #   PHASES ["blink react"]
 #   STREAM_OUTPUT [] the stream's output, e.g. APOLLO-1a2b3c4d (stable per client, or per app with Use App Identity).
 #     Unset: the one Apollo output that appears; the run stops if a second one is there once the stream has settled.
-#   CLIENT_FOCUS [hl.dsp.focus({ window = "address:%s" })] hyprctl dispatch argument focusing the client window
-#     whose address replaces %s (hyprlang: focuswindow address:%s)
+#   CLIENT_FOCUS [hl.dsp.focus({ window = "address:%s" })] Lua dispatcher focusing the client window whose address
+#     replaces %s. The client needs a Lua config: with hyprlang, make the stream window fullscreen before the run.
 #   REACTOR_EXTRA [] extra reactor arguments, e.g. --animate for a stream that never goes idle
 #   PROBE_EXTRA [] extra probe arguments, e.g. --inflight 2 (see probe.c; more requests in flight sample more often
 #     but load the client compositor)
@@ -108,13 +108,17 @@ done
 # From here on the stream window is named by its address: focus can move to another window at any time.
 stream_window() { ssh_client 'hyprctl -j clients' | jq -e --arg a "$window" '.[] | select(.address == $a)'; }
 if ! stream_window | jq -e '.fullscreen > 0' >/dev/null 2>&1; then
-  # The fullscreen dispatcher acts on the focused window, so only send it once the stream window has focus: a window
-  # that closed, or a focus dispatch that failed, must not fullscreen whatever else is focused.
+  [[ "$window" =~ ^0x[0-9a-fA-F]+$ ]] || { log "unexpected client window address [$window]"; exit 1; }
+  # The fullscreen dispatcher acts on the focused window. Focus, check and fullscreen run in one Lua eval on the
+  # client's Hyprland, so a window that closed, a focus that failed or moved meanwhile cannot get another window
+  # fullscreened. Legacy (hyprlang) dispatchers cannot check in between: fullscreen the stream window by hand then.
+  [[ "$CLIENT_FOCUS" == hl.* && "$CLIENT_FULLSCREEN" == hl.* ]] ||
+    { log "CLIENT_FOCUS and CLIENT_FULLSCREEN are not Lua dispatchers; make the stream window fullscreen first"; exit 1; }
   # shellcheck disable=SC2059 # CLIENT_FOCUS is the format
-  ssh_client "hyprctl dispatch $(printf '%q' "$(printf "$CLIENT_FOCUS" "$window")")" >/dev/null || true
-  ssh_client 'hyprctl -j activewindow' | jq -e --arg a "$window" '.address == $a' >/dev/null ||
+  focus="$(printf "$CLIENT_FOCUS" "$window")"
+  lua="hl.dispatch($focus); local w = hl.get_active_window(); if not w or (w.address ~= '$window' and '0x' .. w.address ~= '$window') then error('the stream window did not take focus') end; hl.dispatch($CLIENT_FULLSCREEN)"
+  ssh_client "hyprctl eval $(printf '%q' "$lua")" >/dev/null ||
     { log "could not focus the client stream window $window; not fullscreening anything"; exit 1; }
-  ssh_client "hyprctl dispatch $(printf '%q' "$CLIENT_FULLSCREEN")" >/dev/null
   timeout 1 tail -f /dev/null || true
 fi
 stream_window | jq -r '"client window: \(.class) fullscreen=\(.fullscreen) at \(.at) size \(.size)"' | tee -a "$out/run.log"
