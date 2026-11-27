@@ -3,11 +3,15 @@
  * @brief Test src/platform/linux/hyprland/ipc.* against a live Hyprland session, if one is running.
  *
  * Creates a headless output named APOLLO-TEST-<random>, changes its mode and removes it again.
- * Skipped when no Hyprland instance answers, or when APOLLO_SKIP_LIVE_HYPRLAND is set.
+ * Only runs in the private headless Hyprland of scripts/hyprland/test-live.sh; skipped when it does not answer, or
+ * when APOLLO_SKIP_LIVE_HYPRLAND is set.
  */
 #include "../tests_common.h"
 
 #ifdef SUNSHINE_BUILD_WAYLAND
+
+  // test includes
+  #include "../unit/platform/private_hyprland.h"
 
   // standard includes
   #include <condition_variable>
@@ -82,6 +86,10 @@ namespace {
 
 // Bugs caught: 0, False positives: 0
 TEST(HyprlandLiveTest, HeadlessOutputLifecycle) {
+  // Creates and reconfigures outputs: never on the desktop session.
+  if (!test_wl::in_private_hyprland()) {
+    GTEST_SKIP() << "Needs the private headless Hyprland of scripts/hyprland/test-live.sh";
+  }
   if (std::getenv("APOLLO_SKIP_LIVE_HYPRLAND")) {
     GTEST_SKIP() << "APOLLO_SKIP_LIVE_HYPRLAND is set";
   }

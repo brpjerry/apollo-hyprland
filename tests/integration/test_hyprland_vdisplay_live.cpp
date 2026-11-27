@@ -4,11 +4,15 @@
  *
  * Creates the virtual display for a random identity (APOLLO-<8 random hex digits>) at 2560x1600@120 through
  * platf::vdisplay::create(), checks Hyprland and Wayland capture see it, removes it and checks it is gone.
- * Skipped when no Hyprland instance answers, or when APOLLO_SKIP_LIVE_HYPRLAND is set.
+ * Only runs in the private headless Hyprland of scripts/hyprland/test-live.sh; skipped when it does not answer, or
+ * when APOLLO_SKIP_LIVE_HYPRLAND is set.
  */
 #include "../tests_common.h"
 
 #ifdef SUNSHINE_BUILD_WAYLAND
+
+  // test includes
+  #include "../unit/platform/private_hyprland.h"
 
   // standard includes
   #include <algorithm>
@@ -49,6 +53,10 @@ namespace {
 
 // Bugs caught: 1, False positives: 1
 TEST_F(HyprlandVdisplayLiveTest, CreateStreamableOutputAtClientModeAndRemoveIt) {
+  // Creates and reconfigures outputs: never on the desktop session.
+  if (!test_wl::in_private_hyprland()) {
+    GTEST_SKIP() << "Needs the private headless Hyprland of scripts/hyprland/test-live.sh";
+  }
   if (std::getenv("APOLLO_SKIP_LIVE_HYPRLAND")) {
     GTEST_SKIP() << "APOLLO_SKIP_LIVE_HYPRLAND is set";
   }
@@ -95,6 +103,10 @@ TEST_F(HyprlandVdisplayLiveTest, CreateStreamableOutputAtClientModeAndRemoveIt) 
 
 // Bugs caught: 0, False positives: 0
 TEST_F(HyprlandVdisplayLiveTest, HdrFollowsSetHdrAndSurvivesModeChanges) {
+  // Creates and reconfigures outputs: never on the desktop session.
+  if (!test_wl::in_private_hyprland()) {
+    GTEST_SKIP() << "Needs the private headless Hyprland of scripts/hyprland/test-live.sh";
+  }
   if (std::getenv("APOLLO_SKIP_LIVE_HYPRLAND")) {
     GTEST_SKIP() << "APOLLO_SKIP_LIVE_HYPRLAND is set";
   }
