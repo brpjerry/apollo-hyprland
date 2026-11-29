@@ -63,7 +63,7 @@ namespace platf::vdisplay {
    * @note Safe to call while sessions run: displays of running sessions are never removed.
    * @param only_if_pending Only retry this process's pending work: removing the outputs of ended sessions and
    *        releasing owner files whose release failed. On Linux this queues the retry on the backend's worker thread
-   *        and returns before it ran; without it, the full cleanup runs before the call returns.
+   *        and returns without waiting for it to finish; without it, the full cleanup runs before the call returns.
    */
   void cleanup_stale(bool only_if_pending = false);
 
