@@ -615,6 +615,55 @@ environment, is replaced. The service does not need to be enabled in this setup.
 After logging in, `journalctl --user -u sunshine` should show `Screencasting with Wayland's protocol`. When you log
 out, the service stops: Sunshine receives `SIGTERM` (or `SIGHUP`), ends the running app and cleans up before exiting.
 
+##### Firewall
+Native packages built with `-DCMAKE_INSTALL_PREFIX=/usr` (such as the Arch package) install a firewalld service and a
+ufw application profile for the default base port 47989, but leave them disabled. Apollo uses TCP 47984, 47989, 47990
+and 48010 and UDP 47998-48000; discovery uses mDNS on UDP 5353.
+
+Open them only on the network you stream over. Replace `home` with that network's zone from
+`firewall-cmd --get-active-zones`, or `enp3s0` with its network interface. A firewalld service applies to everything
+the zone admits: its interfaces, any source addresses bound to it, and for the default zone every interface not
+assigned elsewhere. The safest setup is a dedicated, non-default zone that holds only the streaming interface; check
+what it will admit after the reload with `firewall-cmd --permanent --zone=home --list-all`. NetworkManager can also
+put a connection into a zone when it comes up (a VPN, say), so check each connection's zone too:
+
+```bash
+sudo nmcli -g UUID connection show | while IFS= read -r uuid; do
+  sudo nmcli -f connection.id,connection.uuid,connection.zone connection show uuid "$uuid"
+done
+```
+
+```bash
+# firewalld (the service includes mDNS)
+sudo firewall-cmd --permanent --zone=home --add-service=apollo && sudo firewall-cmd --reload
+
+# ufw
+sudo ufw allow in on enp3s0 to any app Apollo
+# If your ufw rules block multicast DNS discovery
+sudo ufw allow in on enp3s0 to any port 5353 proto udp
+```
+
+For a different `port` in `sunshine.conf`, add `port - 47989` to each Apollo TCP and UDP port, and keep mDNS on
+UDP 5353:
+
+- With firewalld, copy `/usr/lib/firewalld/services/apollo.xml` to `/etc/firewalld/services/apollo.xml`, edit its
+  numeric port entries, and run `sudo firewall-cmd --reload`.
+- With ufw, copy `/etc/ufw/applications.d/apollo` to `/etc/ufw/applications.d/apollo-local`, rename its section to
+  `[Apollo Local]`, edit the ports, and enable `'Apollo Local'` as above. If you enabled `Apollo` before, remove its
+  rules with `sudo ufw status numbered` and `sudo ufw delete NUMBER`, checking the numbers again after each deletion.
+  After later port edits, run `sudo ufw app update 'Apollo Local'`. If it reports `Skipped reloading firewall` (it
+  does over SSH, for example), the old ports stay open until you run `sudo ufw reload`. Over SSH, first check that the
+  saved rules still allow SSH, or reload from a local console, since the reload can drop the connection.
+
+AppImage, Flatpak, Homebrew and `/usr/local` builds don't install the definitions where firewalld and ufw look. Copy
+them from `src_assets/linux/misc/firewall/` in the matching source tree: `apollo.xml` to
+`/etc/firewalld/services/apollo.xml`, or `apollo.ufw` to `/etc/ufw/applications.d/apollo`.
+
+##### Tray icon
+The tray icon is a StatusNotifierItem, so it only shows up when something in your session hosts one, such as
+Waybar's `tray` module. Its first entry, *Open Apollo (name:port)*, names the instance and its web UI port, which
+tells several instances apart. `hide_tray_controls` removes the other entries.
+
 ##### Virtual displays
 On Hyprland, a virtual display is a headless output named `APOLLO-` followed by 8 hex digits, created for the
 session and removed when the app quits. Clients see virtual display support once Sunshine reaches Hyprland's IPC
