@@ -250,6 +250,28 @@ describe('client manager', () => {
     wrapper.unmount()
   })
 
+  // A list request started before the save (the disconnect timer's, say) answers with the old permissions.
+  // Bugs caught: 0, False positives: 0
+  it('ignores a client list that a confirmed edit has overtaken', async () => {
+    const wrapper = await mountManager()
+    let answerStale
+    apiFetch.mockImplementationOnce(() => new Promise(resolve => { answerStale = resolve }))
+    const stale = wrapper.vm.refreshClients()
+
+    apiFetch.mockResolvedValueOnce(jsonResponse({ status: false, applied: true, error: 'not saved' }))
+    apiFetch.mockRejectedValueOnce(new Error('offline'))
+    await wrapper.findAll('.client-row')[0].get('.btn-primary').trigger('click')
+    await wrapper.get('#perm-input_kbd-c1').trigger('click')
+    await wrapper.get('form.client-editor').trigger('submit')
+    await flushPromises()
+
+    answerStale(listResponse)
+    await stale
+    await flushPromises()
+    expect(wrapper.vm.clients.find(client => client.uuid === 'c1').perm & PERM.input_kbd).toBe(0)
+    wrapper.unmount()
+  })
+
   // When the list can't be reloaded, the next edit still starts from what the server took away.
   // Bugs caught: 0, False positives: 0
   it('keeps a revocation that took effect in the next edit when the list cannot be reloaded', async () => {

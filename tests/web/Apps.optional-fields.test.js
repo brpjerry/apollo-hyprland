@@ -517,7 +517,8 @@ describe('applications page', () => {
 
   // Bugs caught: 0, False positives: 0
   it('requests covers by the saved order after a reorder whose reload failed', async () => {
-    const wrapper = await mountApps([{ name: 'A', uuid: 'a' }, { name: 'B', uuid: 'b' }])
+    const { flushPromises } = await import('@vue/test-utils')
+    const wrapper = await mountApps([{ name: 'A', uuid: 'a', 'image-path': 'a.png' }, { name: 'B', uuid: 'b', 'image-path': 'b.png' }])
     wrapper.vm.moveApp(0, 1)
     apiFetch.mockImplementation(async url => (url === './api/apps'
       ? { status: 500, json: async () => ({ error: 'apps.json unreadable' }) }
@@ -525,9 +526,11 @@ describe('applications page', () => {
 
     await wrapper.vm.saveOrder()
 
+    await flushPromises()
     expect(wrapper.vm.apps.map(app => app.name)).toEqual(['B', 'A'])
-    expect(wrapper.vm.coverUrl(wrapper.vm.apps[0], 0)).toBe('/api/covers/0')
-    expect(wrapper.vm.coverUrl(wrapper.vm.apps[1], 1)).toBe('/api/covers/1')
+    // Rendered, not only computed: the cards show covers at the confirmed positions.
+    const covers = wrapper.findAll('img.app-poster').map(image => image.attributes('src'))
+    expect(covers).toEqual(['/api/covers/0', '/api/covers/1'])
     wrapper.unmount()
     apiFetch.mockReset()
   })
@@ -572,6 +575,25 @@ describe('applications page', () => {
 
     expect(wrapper.vm.apps.map(app => app.name)).toEqual(['B', 'C'])
     expect(wrapper.findAll('img.app-poster')).toHaveLength(0)
+    wrapper.unmount()
+    apiFetch.mockReset()
+  })
+
+  // The app list reader accepts an app without a name; its placeholder must still render.
+  // Bugs caught: 0, False positives: 0
+  it('renders the placeholder of an unnamed app when cover positions are unknown', async () => {
+    const { flushPromises } = await import('@vue/test-utils')
+    const wrapper = await mountApps([{ name: 'A', uuid: 'a' }, { uuid: 'n', 'image-path': 'n.png' }])
+    apiFetch.mockImplementation(async url => (url === './api/apps/delete'
+      ? { status: 200 }
+      : { status: 500, json: async () => ({ error: 'apps.json unreadable' }) }))
+
+    wrapper.vm.deleteTarget = { index: 0, uuid: 'a', name: 'A' }
+    await wrapper.vm.confirmDelete()
+    await flushPromises()
+
+    expect(wrapper.findAll('.app-card')).toHaveLength(1)
+    expect(wrapper.find('.app-initial').text()).toBe('')
     wrapper.unmount()
     apiFetch.mockReset()
   })

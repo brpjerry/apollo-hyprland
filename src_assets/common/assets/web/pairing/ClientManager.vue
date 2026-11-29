@@ -98,6 +98,8 @@
         // Unpair All stays available, even for an empty list, to retry the save (it saves the whole client state).
         // The client list says so (`unpair_pending`), so this survives a reload of the page.
         unpairPending: false,
+        // Bumped by each list request and each local change to the list: only the latest request may replace it.
+        listGeneration: 0,
       }
     },
     created() {
@@ -113,14 +115,20 @@
       /**
        * @brief Reload the paired clients.
        *
-       * An open editor keeps its changes unless its client is gone. A failed request keeps the last list.
+       * An open editor keeps its changes unless its client is gone. A failed request keeps the last list, and so
+       * does a response that a later request or a local change has overtaken: an older snapshot (the disconnect
+       * timer's, say) must not bring back permissions a save just took away.
        *
        * @return {Promise<void>} Completion of the request.
        */
       async refreshClients() {
+        const generation = ++this.listGeneration
         try {
           const response = await apiFetch('./api/clients/list')
           const body = await response.json()
+          if (generation !== this.listGeneration) {
+            return
+          }
           this.platform = body.platform ?? this.platform
           if (body.status && Array.isArray(body.named_certs)) {
             this.clients = sortClients(body.named_certs.map(normalizeClient))
@@ -163,6 +171,8 @@
             if (client) {
               Object.assign(client, update)
             }
+            // A list request already in flight was answered before this change.
+            this.listGeneration++
           }
           if (!body.status) {
             if (body.applied) {

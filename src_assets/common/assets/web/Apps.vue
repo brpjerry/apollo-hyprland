@@ -72,7 +72,7 @@
               @error="handleImageError"
             />
             <div v-else class="app-poster-placeholder">
-              <span class="app-initial">{{ app.name.charAt(0).toUpperCase() }}</span>
+              <span class="app-initial">{{ (app.name ?? '').charAt(0).toUpperCase() }}</span>
             </div>
             <div class="app-poster-overlay">
               <div v-if="app.cmd" class="app-overlay-row" :title="app.cmd">
