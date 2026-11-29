@@ -75,8 +75,9 @@ foreach(_patch IN LISTS _patches)
                 message(FATAL_ERROR "Unexpected output from git apply --numstat for ${_patch}: ${_line}")
             endif()
             set(_target "${CMAKE_MATCH_1}")
-            if(_target MATCHES "^\"" OR _target MATCHES " => ")
-                message(FATAL_ERROR "Unsupported file name (quoted by git, or with \" => \") in ${_patch}: ${_target}")
+            if(_target MATCHES "^\"" OR _target MATCHES " => " OR _target MATCHES "^[ \t]|[ \t]$")
+                message(FATAL_ERROR "Unsupported file name (quoted by git, with \" => \", or starting or ending with "
+                        "white space) in ${_patch}: '${_target}'")
             endif()
             list(APPEND _files "${_target}")
             math(EXPR _records "${_records} + 1")
@@ -92,15 +93,18 @@ foreach(_patch IN LISTS _patches)
                     apply --whitespace=nowarn --reverse --numstat "${_patch}"
                 WORKING_DIRECTORY "${_source_dir}"
                 OUTPUT_VARIABLE _reverse ERROR_VARIABLE _error RESULT_VARIABLE _result)
+        if(_reverse MATCHES "[];[]")
+            message(FATAL_ERROR "Unsupported file name (a semicolon or square bracket) in ${_patch}")
+        endif()
         string(REGEX REPLACE "[-0-9]+\t[-0-9]+\t" "" _reverse "${_reverse}")
-        string(REGEX REPLACE "[-0-9]+\t[-0-9]+\t" "" _forward "${_numstat}")
-        string(REGEX REPLACE "\n [^\n]*" "" _forward "${_forward}")
+        string(REGEX REPLACE "\n [^\n]*" "" _forward "${_numstat}")
+        string(REGEX REPLACE "[-0-9]+\t[-0-9]+\t" "" _forward "${_forward}")
         string(REPLACE "\n" ";" _reverse "${_reverse}")
         string(REPLACE "\n" ";" _forward "${_forward}")
         list(REMOVE_ITEM _reverse "")
         list(REMOVE_ITEM _forward "")
-        list(SORT _reverse)
-        list(SORT _forward)
+        # Reversed, git lists the files in the opposite order: compared in order, two headers that swap names differ.
+        list(REVERSE _reverse)
         if(NOT _result EQUAL 0 OR NOT _forward STREQUAL _reverse)
             message(FATAL_ERROR "${_patch} has a file header that names two different files (${_reverse} becomes "
                     "${_forward}). ${_regenerate}")
@@ -139,7 +143,9 @@ if(_git_tree)
     foreach(_file IN LISTS _files)
         list(APPEND _exclusions ":(exclude,literal)${_file}")
     endforeach()
-    execute_process(COMMAND "${GIT_EXECUTABLE}" diff --name-only --ignore-submodules=all HEAD -- . ${_exclusions}
+    # By content (a new timestamp is no change), and in git's own order whatever the builder's diff settings.
+    execute_process(COMMAND "${GIT_EXECUTABLE}" -c diff.autoRefreshIndex=true diff -O/dev/null
+            --name-only --ignore-submodules=all HEAD -- . ${_exclusions}
             OUTPUT_VARIABLE _outside RESULT_VARIABLE _result)
     if(NOT _result EQUAL 0)
         message(FATAL_ERROR "git diff failed in ${CMAKE_CURRENT_SOURCE_DIR}")
