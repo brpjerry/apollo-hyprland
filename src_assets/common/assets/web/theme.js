@@ -1,5 +1,10 @@
-// A browser can deny storage (even reading `localStorage` can throw): the page then follows the system theme.
+// A browser can deny storage (even reading `localStorage` can throw): a theme chosen then is kept for this tab only,
+// and without a choice the page follows the system theme.
+let unsavedTheme = null
 const getStoredTheme = () => {
+    if (unsavedTheme) {
+        return unsavedTheme
+    }
     try {
         return localStorage.getItem('theme')
     } catch {
@@ -9,8 +14,10 @@ const getStoredTheme = () => {
 const setStoredTheme = theme => {
     try {
         localStorage.setItem('theme', theme)
+        // Stored: other tabs' changes are read from storage again.
+        unsavedTheme = null
     } catch {
-        // The chosen theme still applies to this page.
+        unsavedTheme = theme
     }
 }
 

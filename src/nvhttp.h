@@ -484,7 +484,7 @@ namespace nvhttp {
    * @param enabled Whether the client should be enabled.
    * Disabling a client stops its streams, and the running app when no stream is left.
    * @return Whether the change is in effect and saved. Enabling that can't be saved is undone; disabling stays in
-   * effect.
+   * effect. A client already in that state needs no save (`saved` true), though a disable still stops its streams.
    */
   client_change_t set_client_enabled(std::string_view uuid, bool enabled);
   /**

@@ -70,7 +70,7 @@
           <button type="button" class="btn btn-primary" :title="$t('pin.edit_client')" @click="editClient(client)">
             <pencil :size="18" class="icon"></pencil>
           </button>
-          <button type="button" class="btn btn-danger" :title="$t('pin.unpair_client')" @click="unpairSingle(client)">
+          <button type="button" class="btn btn-danger" :title="$t('pin.unpair_client')" :disabled="unpairAllPressed" @click="unpairSingle(client)">
             <trash-2 :size="18" class="icon"></trash-2>
           </button>
         </div>
@@ -266,7 +266,18 @@
         clearTimeout(this.disconnectTimer)
         this.disconnectTimer = setTimeout(() => this.refreshClients(), 1000)
       },
+      /**
+       * @brief Unpair one client. One removal at a time: an older answer must not clear the pending flag that a newer,
+       * unsaved removal set.
+       *
+       * @param {object} client Client to unpair.
+       * @return {Promise<void>} Completion of the request and refresh.
+       */
       async unpairSingle(client) {
+        if (this.unpairAllPressed) {
+          return
+        }
+        this.unpairAllPressed = true
         this.actionError = ''
         try {
           const response = await apiFetch('./api/clients/unpair', jsonRequest({ uuid: client.uuid }))
@@ -278,6 +289,8 @@
           this.showUnpairMessage = false
           this.noteActionError(null)
           console.error('Failed to unpair the client', e)
+        } finally {
+          this.unpairAllPressed = false
         }
         await this.refreshClients()
       },
@@ -287,6 +300,8 @@
        * @return {Promise<void>} Completion of the request and refresh.
        */
       async retryUnpairs() {
+        // The retry reports its own outcome; an earlier Unpair All banner no longer applies.
+        this.unpairAllStatus = null
         this.actionError = ''
         this.unpairAllPressed = true
         try {

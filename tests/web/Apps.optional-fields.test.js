@@ -180,12 +180,16 @@ describe('UUID-based applications', () => {
   // A new app has no UUID yet: retrying after a gateway timeout that came after the save would add it twice.
   // Bugs caught: 0, False positives: 0
   it('says a save answered by a gateway or server error is unconfirmed', async () => {
-    const ctx = editContext({ name: 'Steam' })
-    Apps.methods.editApp.call(ctx, 0)
+    const ctx = editContext({ name: 'Existing app' })
+    Apps.methods.newApp.call(ctx)
+    ctx.editForm.name = 'Steam'
     for (const status of [504, 502, 500, 408]) {
+      apiFetch.mockClear()
       apiFetch.mockResolvedValueOnce({ status })
       await Apps.methods.save.call(ctx)
       expect(ctx.editFormError, String(status)).toBe('apps.save_unconfirmed' + 'error')
+      // A create: the request that a retry could duplicate.
+      expect(JSON.parse(apiFetch.mock.calls[0][1].body).index).toBe(-1)
     }
     apiFetch.mockResolvedValueOnce({ status: 400 })
     await Apps.methods.save.call(ctx)

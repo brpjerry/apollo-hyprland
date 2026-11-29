@@ -2639,6 +2639,13 @@ namespace nvhttp {
       for (auto &named_cert_p : client_root.named_devices) {
         if (named_cert_p->uuid == uuid) {
           const bool was_enabled = named_cert_p->enabled;
+          if (was_enabled == enabled) {
+            // Already in that state: nothing to save. (A request that also edits the settings saved it with them, so a
+            // failing second save must not report the state as undone on restart.)
+            change = {.applied = true, .saved = true};
+            cert = named_cert_p->cert;
+            break;
+          }
           named_cert_p->enabled = enabled;
           rebuild_client_cert_chain();
           change = {.applied = true, .saved = save_state()};

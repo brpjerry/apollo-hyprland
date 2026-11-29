@@ -14,7 +14,7 @@ import Pin from '../../src_assets/common/assets/web/Pin.vue'
 import ClientManager from '../../src_assets/common/assets/web/pairing/ClientManager.vue'
 import OtpPairing from '../../src_assets/common/assets/web/pairing/OtpPairing.vue'
 import { buildClientUpdate, createClientDraft, isValidDisplayMode, normalizeClient, sortClients } from '../../src_assets/common/assets/web/pairing/clients'
-import { loadAutoTheme } from '../../src_assets/common/assets/web/theme'
+import { getPreferredTheme, loadAutoTheme, setupThemeToggleListener } from '../../src_assets/common/assets/web/theme'
 import { OTP_LIFETIME_MS, buildDeepLink, guessHost, readSavedHost, saveHost } from '../../src_assets/common/assets/web/pairing/otp'
 import { PERM, hasPermission, isSuppressed, permToStr, sanitizePermissions, togglePermission } from '../../src_assets/common/assets/web/pairing/permissions'
 
@@ -230,8 +230,8 @@ describe('client manager', () => {
     wrapper.unmount()
   })
 
-  // After an unpair that couldn't be saved the list is empty, but the state file still holds the client: Unpair All
-  // is the way to retry the save.
+  // After an unpair that couldn't be saved, the state file still holds the client. The retry only saves; Unpair All
+  // would revoke the clients that were kept.
   // Bugs caught: 0, False positives: 0
   it('offers a retry that only saves an unsaved unpair, never Unpair All', async () => {
     const wrapper = await mountManager()
@@ -309,6 +309,43 @@ describe('client manager', () => {
   })
 
   // A page opened (or reloaded) after an unpair whose save failed learns of it from the client list.
+  // An older unpair's success must not clear the pending flag a newer, unsaved one set: one removal at a time.
+  // Bugs caught: 0, False positives: 0
+  it('takes one unpair at a time', async () => {
+    const wrapper = await mountManager()
+    let answerFirst
+    apiFetch.mockImplementationOnce(() => new Promise(resolve => { answerFirst = resolve }))
+    const rows = wrapper.findAll('.client-row')
+    await rows[0].get('.btn-danger').trigger('click')
+    await flushPromises()
+    expect(rows[1].get('.btn-danger').element.disabled).toBe(true)
+    await wrapper.vm.unpairSingle({ uuid: 'c2' })
+    expect(apiFetch.mock.calls.filter(([url]) => url === './api/clients/unpair')).toHaveLength(1)
+
+    answerFirst(jsonResponse({ status: true }))
+    await flushPromises()
+    expect(wrapper.findAll('.client-row')[1].get('.btn-danger').element.disabled).toBe(false)
+    wrapper.unmount()
+  })
+
+  // Bugs caught: 0, False positives: 0
+  it('clears the Unpair All error when its save is retried', async () => {
+    const wrapper = await mountManager()
+    apiFetch.mockResolvedValueOnce(jsonResponse({ status: false, applied: true, error: 'not saved' }))
+    apiFetch.mockResolvedValue(jsonResponse({ status: true, platform: 'linux', named_certs: [], unpair_pending: true }))
+    await wrapper.findAll('.btn-danger')[0].trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('pin.unpair_all_error')
+
+    apiFetch.mockResolvedValueOnce(jsonResponse({ status: true }))
+    apiFetch.mockResolvedValue(jsonResponse({ status: true, platform: 'linux', named_certs: [], unpair_pending: false }))
+    await wrapper.get('#retry-unpairs').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('pin.unpair_all_error')
+    expect(wrapper.find('#retry-unpairs').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   // Bugs caught: 0, False positives: 0
   it('offers the save retry when the server says an unpair is unsaved', async () => {
     apiFetch.mockResolvedValue(jsonResponse({ status: true, platform: 'linux', named_certs: [], unpair_pending: true }))
@@ -793,5 +830,27 @@ describe('theme without browser storage', () => {
       Object.defineProperty(globalThis, 'localStorage', local)
       Object.defineProperty(globalThis, 'sessionStorage', session)
     }
+  })
+
+  // The system theme changing, or the next route's theme menu, reads the choice again.
+  // Bugs caught: 0, False positives: 0
+  it('keeps a theme chosen while storage refuses writes for this tab', () => {
+    vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: false, addEventListener: vi.fn() })))
+    document.body.innerHTML = '<button data-bs-theme-value="dracula"></button><button data-bs-theme-value="light"></button>'
+    setupThemeToggleListener()
+    const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('quota', 'QuotaExceededError')
+    })
+    try {
+      document.querySelector('[data-bs-theme-value="dracula"]').click()
+      expect(getPreferredTheme()).toBe('dracula')
+    } finally {
+      setItem.mockRestore()
+    }
+    // Once storage works again, it holds the choice.
+    document.querySelector('[data-bs-theme-value="light"]').click()
+    expect(getPreferredTheme()).toBe('light')
+    localStorage.removeItem('theme')
+    document.body.innerHTML = ''
   })
 })

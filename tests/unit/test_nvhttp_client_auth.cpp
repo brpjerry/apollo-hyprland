@@ -659,6 +659,20 @@ TEST_F(UnsavableClientStateTest, RetryingPendingUnpairsOnlySavesThem) {
   EXPECT_EQ(clients.at(1).at("uuid"), new_uuid);
 }
 
+// A request that edits the settings and repeats the enabled state: the state needed no save of its own, so a failing
+// second save must not say it will be undone on restart.
+// Bugs caught: 0, False positives: 0
+TEST_F(UnsavableClientStateTest, RepeatingTheEnabledStateNeedsNoSave) {
+  const auto unchanged = nvhttp::set_client_enabled(uuid, true);
+  EXPECT_TRUE(unchanged);
+  EXPECT_TRUE(nvhttp::test_support::authorize_client_certificate(credentials.x509));
+  const nvhttp::client_change_t settings_saved {.applied = true, .saved = true};
+  const auto combined = nvhttp::combine_client_changes(settings_saved, true, unchanged);
+  EXPECT_TRUE(combined);
+  EXPECT_TRUE(combined.partly.empty());
+  expect_state_file_untouched();
+}
+
 // Bugs caught: 0, False positives: 0
 TEST_F(UnsavableClientStateTest, OnlyUnsavedRemovalsArePendingUnpairs) {
   // A grant that couldn't be saved was undone: nothing is pending, and an unknown client is just not found.
