@@ -409,6 +409,45 @@ describe('client manager', () => {
     wrapper.unmount()
   })
 
+  // Another admin unpaired the client: the switch must say that the toggle did nothing.
+  // Bugs caught: 0, False positives: 0
+  it('says why a toggle failed, and that it failed when the server gives no reason', async () => {
+    const wrapper = await mountManager()
+    apiFetch.mockResolvedValueOnce(jsonResponse({ status: false, error: 'Paired client not found' }))
+    await wrapper.get('#toggle-c2').trigger('change')
+    await flushPromises()
+    expect(wrapper.get('.alert-danger').text()).toBe('Paired client not found')
+
+    apiFetch.mockResolvedValueOnce(jsonResponse({ status: false }))
+    await wrapper.get('#toggle-c2').trigger('change')
+    await flushPromises()
+    expect(wrapper.get('.alert-danger').text()).toBe('pin.client_change_failed')
+    wrapper.unmount()
+  })
+
+  // The unpair's list request succeeds but a later one (the disconnect timer's) fails: the list shown is the old one.
+  // Bugs caught: 0, False positives: 0
+  it('warns that the list may be stale when its latest refresh failed', async () => {
+    const wrapper = await mountManager()
+    let answerFirst
+    apiFetch.mockImplementationOnce(() => new Promise(resolve => { answerFirst = resolve }))
+    const first = wrapper.vm.refreshClients()
+    apiFetch.mockRejectedValueOnce(new Error('offline'))
+    await wrapper.vm.refreshClients()
+    answerFirst(jsonResponse({ status: true, platform: 'linux', named_certs: [] }))
+    await first
+    await flushPromises()
+
+    expect(wrapper.findAll('.client-row')).toHaveLength(2)
+    expect(wrapper.find('.alert-warning').text()).toBe('pin.client_list_refresh_failed')
+
+    // The next successful refresh clears the warning.
+    await wrapper.vm.refreshClients()
+    await flushPromises()
+    expect(wrapper.find('.alert-warning').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   // Bugs caught: 0, False positives: 0
   it('enables, disconnects and unpairs by UUID', async () => {
     const wrapper = await mountManager()

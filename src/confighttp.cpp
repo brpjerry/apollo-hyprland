@@ -650,6 +650,10 @@ namespace confighttp {
       return;
     }
     if (change.saved) {
+      if (!change.applied) {
+        // Nothing to save because there was nothing to change: the client is gone (another admin unpaired it).
+        output_tree["error"] = "Paired client not found";
+      }
       return;
     }
     output_tree["applied"] = change.applied;

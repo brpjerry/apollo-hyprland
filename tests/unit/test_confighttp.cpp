@@ -2452,7 +2452,7 @@ TEST_F(ConfigHttpTest, AToggleOfAnUnknownClientReportsNoSettingsChange) {
   const auto body = json::parse(response->content.string());
   EXPECT_EQ(body.at("status"), false);
   EXPECT_FALSE(body.value("applied", false));
-  EXPECT_FALSE(body.contains("error"));
+  EXPECT_EQ(body.at("error"), "Paired client not found");
 }
 
 // Bugs caught: 0, False positives: 0

@@ -31,6 +31,10 @@
       <div class="alert alert-danger mt-3" v-if="actionError">
         {{ actionError }}
       </div>
+      <!-- The list shown may be out of date: its latest refresh failed. -->
+      <div class="alert alert-warning mt-3" v-if="listRefreshFailed">
+        {{ $t('pin.client_list_refresh_failed') }}
+      </div>
     </div>
     <ul class="list-group list-group-flush" v-if="clients.length > 0">
       <li v-for="client in clients" :key="client.uuid" class="list-group-item">
@@ -100,6 +104,8 @@
         unpairPending: false,
         // Bumped by each list request and each local change to the list: only the latest request may replace it.
         listGeneration: 0,
+        // The latest list request failed, so the list shown may be stale (e.g. still showing an unpaired client).
+        listRefreshFailed: false,
       }
     },
     created() {
@@ -130,7 +136,8 @@
             return
           }
           this.platform = body.platform ?? this.platform
-          if (body.status && Array.isArray(body.named_certs)) {
+          this.listRefreshFailed = !body.status || !Array.isArray(body.named_certs)
+          if (!this.listRefreshFailed) {
             this.clients = sortClients(body.named_certs.map(normalizeClient))
             // The server knows about an unsaved unpair even after this page was reloaded.
             this.unpairPending = body.unpair_pending ?? this.unpairPending
@@ -139,6 +146,10 @@
             }
           }
         } catch (e) {
+          // Only the latest request decides what the list shows, so only its failure makes the list stale.
+          if (generation === this.listGeneration) {
+            this.listRefreshFailed = true
+          }
           console.error('Failed to load paired clients', e)
         }
       },
@@ -201,8 +212,9 @@
        * @param {object} body Response body of a client change.
        */
       noteActionError(body) {
-        if (body && body.status !== true && body.error) {
-          this.actionError = body.error
+        if (body && body.status !== true) {
+          // Without a reason from the server (an older server, or a proxy), still say the change failed.
+          this.actionError = body.error || this.$t('pin.client_change_failed')
         }
         // Covers an unpair whose follow-up list request fails; a successful one reports `unpair_pending` itself.
         if (body && body.status !== true && body.applied === true) {
