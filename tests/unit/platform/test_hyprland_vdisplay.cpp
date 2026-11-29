@@ -1060,11 +1060,32 @@ TEST(HyprlandVdisplayTest, ReusingAnEndedOutputKeepsWhatTheUserChanged) {
   EXPECT_TRUE(vd.remove(client_identity()));
 }
 
+// Bugs caught: 1, False positives: 0
+TEST(HyprlandVdisplayTest, ReusingAnEndedOutputKeepsWhatTheUserChangedEvenIfItCannotBeSaved) {
+  // As above, with a settings file that cannot be written (a directory in its place): the scale the user set must not
+  // be replaced by the older file's.
+  fake_hyprland_t hypr;
+  fs::create_directories(hypr.settings_file());
+  hyprland::vdisplay_t vd {hypr.options()};
+  ASSERT_EQ(vd.init(), status_e::ok);
+  hypr.wait_for_listener();
+  ASSERT_EQ(vd.create(client_identity(), "Living Room", {2560, 1600, 120000}), client_output);
+  hypr.update_monitor(client_output, [](fake_monitor_t &m) {
+    m.scale = 2.0;
+  });
+  hypr.monitors_fail = true;
+  EXPECT_FALSE(vd.remove(client_identity()));
+  hypr.monitors_fail = false;
+
+  ASSERT_EQ(vd.create(client_identity(), "Living Room", {2560, 1600, 120000}), client_output);
+  auto m = hypr.monitor(client_output);
+  ASSERT_TRUE(m);
+  EXPECT_DOUBLE_EQ(m->scale, 2.0);
+  EXPECT_TRUE(vd.remove(client_identity()));
+}
+
 // Bugs caught: 0, False positives: 0
 TEST(HyprlandVdisplayTest, OwnerFileThatCouldNotBeDeletedIsReleasedLater) {
-  if (::geteuid() == 0) {
-    GTEST_SKIP() << "root deletes from a read-only directory";
-  }
   fake_hyprland_t hypr;
   hyprland::vdisplay_t vd {hypr.options()};
   ASSERT_EQ(vd.init(), status_e::ok);
@@ -1073,6 +1094,22 @@ TEST(HyprlandVdisplayTest, OwnerFileThatCouldNotBeDeletedIsReleasedLater) {
 
   // The state directory does not allow deleting while the display goes: its claim would keep the name taken.
   fs::permissions(hypr.state_dir(), fs::perms::owner_read | fs::perms::owner_exec);
+  {
+    // Root, or CAP_DAC_OVERRIDE, deletes anyway: then there is nothing to test.
+    const auto probe = hypr.state_dir() / "probe";
+    std::error_code ec;
+    fs::permissions(hypr.state_dir(), fs::perms::owner_all);
+    std::ofstream {probe} << "x";
+    fs::permissions(hypr.state_dir(), fs::perms::owner_read | fs::perms::owner_exec);
+    const bool can_delete = fs::remove(probe, ec);
+    if (can_delete) {
+      fs::permissions(hypr.state_dir(), fs::perms::owner_all);
+      GTEST_SKIP() << "this process can delete from a read-only directory";
+    }
+    fs::permissions(hypr.state_dir(), fs::perms::owner_all);
+    fs::remove(probe, ec);
+    fs::permissions(hypr.state_dir(), fs::perms::owner_read | fs::perms::owner_exec);
+  }
   EXPECT_TRUE(vd.remove(client_identity()));
   fs::permissions(hypr.state_dir(), fs::perms::owner_all);
   EXPECT_EQ(owner_pid(hypr.state_dir() / client_output), ::getpid());
@@ -1182,8 +1219,14 @@ TEST(HyprlandVdisplayTest, CreateLeavesAnOutputAnotherInstanceIsCreating) {
     EXPECT_EQ(owner_pid(hypr.state_dir() / client_output), other_apollo.pid());
   }
 
-  // A claim whose PID was started after the owner recorded it is a crashed instance's, reused: taken over.
-  write_owner(hypr.state_dir(), client_output, other_apollo.pid(), start_time_of(other_apollo.pid()) + 1);
+  // A claim whose PID was started after the owner recorded it is a crashed instance's, reused: taken over. Without
+  // a start time from /proc nothing proves that, and the live PID keeps its claim.
+  const auto started = start_time_of(other_apollo.pid());
+  write_owner(hypr.state_dir(), client_output, other_apollo.pid(), started + 1);
+  if (started == 0) {
+    EXPECT_EQ(vd.create(client_identity(), "Living Room", {1280, 720, 60000}), "");
+    return;
+  }
   ASSERT_EQ(vd.create(client_identity(), "Living Room", {1280, 720, 60000}), client_output);
   EXPECT_TRUE(vd.remove(client_identity()));
   EXPECT_FALSE(fs::exists(hypr.state_dir() / client_output));
@@ -1240,12 +1283,13 @@ TEST(HyprlandVdisplayTest, CleanupStaleRemovesOnlyOrphanedApolloOutputs) {
   EXPECT_FALSE(hypr.monitor("APOLLO-0badf00d"));
   EXPECT_FALSE(fs::exists(hypr.state_dir() / "APOLLO-0badf00d"));
   EXPECT_TRUE(hypr.monitor("APOLLO-cafebabe"));
-  EXPECT_FALSE(hypr.monitor("APOLLO-feedf00d"));
+  // Without a start time from /proc a live PID keeps its output.
+  EXPECT_EQ(hypr.monitor("APOLLO-feedf00d").has_value(), started == 0);
   EXPECT_TRUE(hypr.monitor("APOLLO-c0ffee00"));
   EXPECT_TRUE(hypr.monitor("APOLLO-TEST-12345678"));
   EXPECT_TRUE(hypr.monitor("HEADLESS-2"));
   EXPECT_TRUE(hypr.monitor("DP-1"));
-  EXPECT_EQ(hypr.count_requests("/output remove"), 3u);
+  EXPECT_EQ(hypr.count_requests("/output remove"), started == 0 ? 2u : 3u);
 
   // Outputs of the running session survive later cleanups (proc::refresh() calls it on every app list reload).
   hypr.wait_for_listener();

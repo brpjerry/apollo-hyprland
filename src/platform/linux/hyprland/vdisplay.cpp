@@ -334,9 +334,12 @@ namespace hyprland {
     }
 
     // A fresh session state for the entry: remembered settings, this session's scale factor, not isolated yet.
-    const auto start_session = [&](owned_t &entry) {
+    // `keep_settings`: the entry's settings are newer than the file (learned, but the file could not be written).
+    const auto start_session = [&](owned_t &entry, bool keep_settings = false) {
       entry.identity = identity;
-      entry.settings = store_.load(name);
+      if (!keep_settings) {
+        entry.settings = store_.load(name);
+      }
       entry.settings.client_name = client_name;
       entry.scale_percent = mode.scale_percent > 0 ? mode.scale_percent : 100;
       entry.isolated = false;
@@ -358,11 +361,13 @@ namespace hyprland {
     if (auto it = owned_.find(name); exists && it != owned_.end()) {
       // Created by this process and still there (e.g. a second launch for the same identity): reuse it.
       BOOST_LOG(info) << "Hyprland virtual display: reusing "sv << name << " for "sv << client_name;
-      if (it->second.ended) {
-        // The ended session's removal did not get as far as saving what the user changed: do it now.
+      const bool ended = it->second.ended;
+      if (ended) {
+        // The ended session's removal did not get as far as saving what the user changed: do it now, and keep it for
+        // this session even if the file cannot be written.
         learn_locked(name, it->second, *monitor);
       }
-      start_session(it->second);
+      start_session(it->second, ended);
       const auto rule = rule_for_locked(name, it->second, mode, std::nullopt);
       if (!apply_rule_locked(it->second, rule, mode)) {
         BOOST_LOG(error) << "Hyprland virtual display: "sv << name << " did not take mode "sv << *rule.mode;

@@ -132,6 +132,24 @@ TEST(HyprlandDisplaySettingsTest, StoreKeepsTheOldFileWhenTheWriteFails) {
 }
 
 // Bugs caught: 0, False positives: 0
+TEST(HyprlandDisplaySettingsTest, StoreThatCannotBeReadLoadsNothingAndSavesNothing) {
+  // A directory in the file's place makes the read itself fail (not just the parse): that must not throw out of
+  // create().
+  hyprland_fakes::temp_dir_t tmp;
+  const auto file = tmp.path() / "vdisplay_settings.json";
+  std::filesystem::create_directories(file);
+  display_settings_store_t store {file};
+  display_settings_t settings;
+  EXPECT_NO_THROW(settings = store.load("APOLLO-1a2b3c4d"));
+  EXPECT_TRUE(settings.empty());
+  display_settings_t a;
+  a.scale = 2.0;
+  bool saved = true;
+  EXPECT_NO_THROW(saved = store.save("APOLLO-1a2b3c4d", a));
+  EXPECT_FALSE(saved);
+}
+
+// Bugs caught: 0, False positives: 0
 TEST(HyprlandDisplaySettingsTest, WorkspaceNamesAndSelectors) {
   EXPECT_EQ(default_workspace_name("APOLLO-1a2b3c4d"), "apollo-1a2b3c4d");
   EXPECT_EQ(workspace_selector("apollo-1a2b3c4d"), "name:apollo-1a2b3c4d");

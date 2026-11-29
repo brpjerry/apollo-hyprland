@@ -21,6 +21,7 @@
 #include <cctype>
 #include <charconv>
 #include <cmath>
+#include <exception>
 #include <format>
 #include <fstream>
 #include <sstream>
@@ -148,7 +149,15 @@ namespace hyprland {
     if (!in) {
       return result;
     }
-    auto json = nlohmann::json::parse(in, nullptr, false);
+    nlohmann::json json;
+    try {
+      // Parse errors are reported as discarded; a read error (EIO, a directory in the file's place) still throws from
+      // the stream buffer.
+      json = nlohmann::json::parse(in, nullptr, false);
+    } catch (const std::exception &e) {
+      BOOST_LOG(warning) << "Hyprland virtual display: cannot read settings file "sv << path_.string() << ": "sv << e.what();
+      return result;
+    }
     if (json.is_discarded() || !json.is_object()) {
       BOOST_LOG(warning) << "Hyprland virtual display: ignoring unreadable settings file "sv << path_.string();
       return result;
