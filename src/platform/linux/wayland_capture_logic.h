@@ -467,6 +467,18 @@ namespace wl {
   };
 
   /**
+   * @brief Whether a BGRA frame of this size can be read back from GL into system memory in one call.
+   * @details glGetTextureSubImage() takes the buffer size as a GLsizei (int).
+   *
+   * @param width Width in pixels.
+   * @param height Height in pixels.
+   * @return True when the frame is not empty and its byte count fits an int.
+   */
+  inline bool fits_gl_readback(int width, int height) {
+    return width > 0 && height > 0 && static_cast<std::int64_t>(width) * 4 * height <= std::numeric_limits<std::int32_t>::max();
+  }
+
+  /**
    * @brief Copies an image row by row, optionally flipping it vertically.
    */
   inline void copy_rows(const std::uint8_t *src, std::size_t src_pitch, std::uint8_t *dst, std::size_t dst_pitch, std::size_t row_bytes, std::size_t rows, bool flip) {

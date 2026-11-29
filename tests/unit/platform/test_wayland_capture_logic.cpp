@@ -368,6 +368,16 @@ TEST(WaylandCaptureLogic, CopyRowsFlipsVertically) {
 }
 
 // Bugs caught: 0, False positives: 0
+TEST(WaylandCaptureLogic, GlReadbackFitsAGlsizei) {
+  EXPECT_TRUE(wl::fits_gl_readback(7680, 4320));
+  // 2^31 bytes of BGRA: one more than glGetTextureSubImage() can be told.
+  EXPECT_FALSE(wl::fits_gl_readback(32768, 16384));
+  EXPECT_TRUE(wl::fits_gl_readback(32768, 16383));
+  EXPECT_FALSE(wl::fits_gl_readback(0, 1080));
+  EXPECT_FALSE(wl::fits_gl_readback(1920, -1));
+}
+
+// Bugs caught: 0, False positives: 0
 TEST(WaylandCaptureLogic, PrefersTenBitDmabufsOnlyWhenAsked) {
   // A 10-bit output with misc.screencopy_force_8b = false: Hyprland offers its 10-bit format.
   auto c = hyprland_constraints();

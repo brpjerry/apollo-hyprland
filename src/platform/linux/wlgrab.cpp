@@ -767,6 +767,12 @@ namespace wl {
       hdr_frames = hwdevice_type == platf::mem_type_e::cuda;
 #endif
 
+      if (!fits_gl_readback(width, height)) {
+        BOOST_LOG(warning) << "[wlgrab] Output "sv << width << 'x' << height << " is too large to read back from GL, using SHM-only capture"sv;
+        dmabuf.allow_dmabuf = false;
+        return 0;
+      }
+
       egl_display = egl::make_display(display.get());
       if (!egl_display) {
         BOOST_LOG(warning) << "[wlgrab] EGL init failed, using SHM-only capture"sv;

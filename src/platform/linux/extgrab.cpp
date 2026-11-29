@@ -676,6 +676,10 @@ namespace wl {
 #endif
 
       if (!pool.spec.shm) {
+        if (!fits_gl_readback(width, height)) {
+          BOOST_LOG(error) << "Output "sv << width << 'x' << height << " is too large to read back from GL"sv;
+          return -1;
+        }
         egl_display = egl::make_display(display.get());
         if (!egl_display) {
           return -1;
