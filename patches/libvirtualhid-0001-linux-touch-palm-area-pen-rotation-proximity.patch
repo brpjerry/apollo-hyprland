@@ -10,7 +10,8 @@ LizardByte/libvirtualhid dd8153df:
 - A cancelled touch contact turns into a palm (ABS_MT_TOOL_TYPE
   MT_TOOL_PALM) before it lifts, so libinput reports a touch cancel
   instead of a completed tap; the slot is a finger again for the next
-  contact.
+  contact. A contact whose lift could not be written stays known, so a
+  later release or cancel can lift it.
 - Touch contacts carry their area (ABS_MT_TOUCH_MAJOR/MINOR, from
   TouchContact's axes in viewport pixels). The ellipse is scaled as a
   whole, so its axes and ABS_MT_ORIENTATION agree on a viewport whose
@@ -21,16 +22,17 @@ LizardByte/libvirtualhid dd8153df:
   tip lifted, held buttons released and pressed again when it returns),
   in a frame of its own. A tool change takes the old tool out first, and
   a tool whose release was written but not synced finishes leaving
-  before it comes back. Buttons wait until a tool's entry is synced, so
-  a press never reaches a tool that is replaced before then.
+  before it comes back, as does one whose exit failed part way.
+  Buttons wait until a tool's entry is synced, so a press never reaches
+  a tool that is replaced before then.
 - Test hooks that run a sequence of operations on a pipe-backed (or a
   fake, failing) touchscreen or pen tablet.
 ---
  src/include/libvirtualhid/types.hpp                |   8 +
- src/platform/linux/uhid_backend.cpp                | 274 ++++++++++++++++++++-
- .../include/fixtures/linux_backend_test_hooks.hpp  |  71 ++++++
- tests/fixtures/linux_backend_test_hooks.cpp        |  58 +++++
- 4 files changed, 401 insertions(+), 10 deletions(-)
+ src/platform/linux/uhid_backend.cpp                | 283 ++++++++++++++++++++-
+ .../include/fixtures/linux_backend_test_hooks.hpp  |  95 +++++++
+ tests/fixtures/linux_backend_test_hooks.cpp        |  74 ++++++
+ 4 files changed, 449 insertions(+), 11 deletions(-)
 
 diff --git a/src/include/libvirtualhid/types.hpp b/src/include/libvirtualhid/types.hpp
 index 3cc6601..f24269b 100644
@@ -52,7 +54,7 @@ index 3cc6601..f24269b 100644
       * @brief Pointer transition represented by this tool state.
       */
 diff --git a/src/platform/linux/uhid_backend.cpp b/src/platform/linux/uhid_backend.cpp
-index 34d68e2..99ce731 100644
+index 34d68e2..0f7fc2f 100644
 --- a/src/platform/linux/uhid_backend.cpp
 +++ b/src/platform/linux/uhid_backend.cpp
 @@ -93,6 +93,8 @@ namespace lvh::detail {
@@ -198,12 +200,12 @@ index 34d68e2..99ce731 100644
          if (!is_open()) {
            return OperationStatus::failure(ErrorCode::device_closed, "uinput touch device is closed");
          }
-@@ -2043,7 +2135,15 @@ namespace lvh::detail {
+@@ -2043,10 +2135,19 @@ namespace lvh::detail {
          if (const auto status = select_slot(slot_it->second); !status.ok()) {
            return status;
          }
+-        contacts_.erase(slot_it);
 +        const auto slot = slot_it->second;
-         contacts_.erase(slot_it);
 +        if (!update_trackpad_buttons && transition == PointerTransition::cancel) {
 +          // libinput cancels a contact that turns into a palm (LIBINPUT_EVENT_TOUCH_CANCEL) instead of lifting it.
 +          if (const auto status = emit_event(EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_PALM); !status.ok()) {
@@ -212,9 +214,14 @@ index 34d68e2..99ce731 100644
 +          palm_slots_[slot] = true;
 +        }
          if (const auto status = emit_event(EV_ABS, ABS_MT_TRACKING_ID, -1); !status.ok()) {
++          // Still down on the device: keep the contact, so a later release or cancel can lift it.
            return status;
          }
-@@ -2136,6 +2236,7 @@ namespace lvh::detail {
++        contacts_.erase(slot_it);
+ 
+         if (update_trackpad_buttons) {
+           if (const auto status = emit_trackpad_tool_buttons(); !status.ok()) {
+@@ -2136,6 +2237,7 @@ namespace lvh::detail {
  
        std::string device_name_;
        std::map<std::int32_t, int> contacts_;
@@ -222,7 +229,7 @@ index 34d68e2..99ce731 100644
        int current_slot_ = -1;
        std::uint32_t next_tracking_id_ = 0;
        bool new_slot_ = false;
-@@ -2161,8 +2262,8 @@ namespace lvh::detail {
+@@ -2161,8 +2263,8 @@ namespace lvh::detail {
          return place_touch_contact(contact, false);
        }
  
@@ -233,7 +240,7 @@ index 34d68e2..99ce731 100644
        }
  
        OperationStatus close() override {
-@@ -2194,8 +2295,8 @@ namespace lvh::detail {
+@@ -2194,8 +2296,8 @@ namespace lvh::detail {
          return place_touch_contact(contact, true);
        }
  
@@ -244,7 +251,7 @@ index 34d68e2..99ce731 100644
        }
  
        OperationStatus button(bool pressed) override {
-@@ -2278,6 +2379,9 @@ namespace lvh::detail {
+@@ -2278,6 +2380,9 @@ namespace lvh::detail {
          if (const auto status = map_output(state.viewport, true); !status.ok()) {
            return status;
          }
@@ -254,7 +261,7 @@ index 34d68e2..99ce731 100644
          if (const auto status = update_pen_tool(state.tool); !status.ok()) {
            return status;
          }
-@@ -2293,13 +2397,29 @@ namespace lvh::detail {
+@@ -2293,13 +2398,29 @@ namespace lvh::detail {
          if (const auto status = emit_pen_tilt(state); !status.ok()) {
            return status;
          }
@@ -285,7 +292,7 @@ index 34d68e2..99ce731 100644
          if (const auto status = emit_event(EV_KEY, static_cast<std::uint16_t>(pen_button_to_linux(button)), pressed ? 1 : 0); !status.ok()) {
            return status;
          }
-@@ -2323,17 +2443,138 @@ namespace lvh::detail {
+@@ -2323,17 +2444,143 @@ namespace lvh::detail {
          return emit_event(EV_KEY, static_cast<std::uint16_t>(tool_code), value);
        }
  
@@ -328,15 +335,20 @@ index 34d68e2..99ce731 100644
 +        if (proximity_ == Proximity::pending_out) {
 +          return finish_leaving();
 +        }
++        // An entry that was not synced, or an exit that failed part way, may have left buttons pressed or released
++        // that differ from the held set: release all of them then.
++        const auto release_all = proximity_ != Proximity::in;
++        // From the first write on, the tool counts as leaving, so a returning tool finishes the exit and presses its
++        // held buttons again.
++        proximity_ = Proximity::releasing;
 +        if (const auto status = emit_event(EV_KEY, BTN_TOUCH, 0); !status.ok()) {
 +          return status;
 +        }
 +        if (const auto status = emit_event(EV_ABS, ABS_PRESSURE, 0); !status.ok()) {
 +          return status;
 +        }
-+        // Buttons still held stay held, and are pressed again when the tool comes back. An entry that was not synced
-+        // may have pressed buttons that were released since, so all of them are released then.
-+        if (const auto status = proximity_ == Proximity::pending_in ? emit_all_buttons(0) : emit_held_buttons(0); !status.ok()) {
++        // Buttons still held stay held, and are pressed again when the tool comes back.
++        if (const auto status = release_all ? emit_all_buttons(0) : emit_held_buttons(0); !status.ok()) {
 +          return status;
 +        }
          if (const auto status = emit_pen_tool(last_tool_, 0); !status.ok()) {
@@ -427,7 +439,7 @@ index 34d68e2..99ce731 100644
          return OperationStatus::success();
        }
  
-@@ -2379,6 +2620,19 @@ namespace lvh::detail {
+@@ -2379,6 +2626,20 @@ namespace lvh::detail {
  
        std::string device_name_;
        PenToolType last_tool_ = PenToolType::unchanged;
@@ -438,6 +450,7 @@ index 34d68e2..99ce731 100644
 +        out,  ///< Out of proximity.
 +        in,  ///< In proximity.
 +        pending_in,  ///< Entry written, its SYN_REPORT not yet.
++        releasing,  ///< Exit started, the tool's release not written yet.
 +        pending_out,  ///< Release written, its SYN_REPORT not yet.
 +      };
 +
@@ -448,7 +461,7 @@ index 34d68e2..99ce731 100644
  
  #if defined(LIBVIRTUALHID_HAVE_XTEST)
 diff --git a/tests/fixtures/include/fixtures/linux_backend_test_hooks.hpp b/tests/fixtures/include/fixtures/linux_backend_test_hooks.hpp
-index 6f1ad16..726c218 100644
+index 6f1ad16..4ccb0e5 100644
 --- a/tests/fixtures/include/fixtures/linux_backend_test_hooks.hpp
 +++ b/tests/fixtures/include/fixtures/linux_backend_test_hooks.hpp
 @@ -10,6 +10,7 @@
@@ -459,7 +472,7 @@ index 6f1ad16..726c218 100644
  #include <vector>
  
  // local includes
-@@ -488,6 +489,51 @@ namespace lvh::detail::test {
+@@ -488,6 +489,66 @@ namespace lvh::detail::test {
      OperationStatus pen_tablet_close_status;
    };
  
@@ -494,6 +507,21 @@ index 6f1ad16..726c218 100644
 +  };
 +
 +  /**
++   * @brief Result of touchscreen operations that each report their own status.
++   */
++  struct LinuxTouchStepsResult {
++    /**
++     * @brief Status of each operation, in order.
++     */
++    std::vector<OperationStatus> statuses;
++
++    /**
++     * @brief Events written successfully.
++     */
++    std::vector<LinuxInputEventRecord> events;
++  };
++
++  /**
 +   * @brief Result of pen tablet operations that each report their own status.
 +   */
 +  struct LinuxPenStepsResult {
@@ -511,7 +539,7 @@ index 6f1ad16..726c218 100644
    /**
     * @brief Event code recorded from a fake libevdev device definition.
     */
-@@ -1048,6 +1094,31 @@ namespace lvh::detail::test {
+@@ -1048,6 +1109,40 @@ namespace lvh::detail::test {
     */
    LinuxInputSubmissionResult linux_uinput_pen_tablet_transition_pipe();
  
@@ -532,6 +560,15 @@ index 6f1ad16..726c218 100644
 +  LinuxInputSubmissionResult linux_uinput_pen_tablet_steps_pipe(const std::vector<LinuxPenStep> &steps);
 +
 +  /**
++   * @brief Run touchscreen operations on a fake device whose writes can fail.
++   *
++   * @param steps Operations in order; each runs even when an earlier one failed.
++   * @param fail_write_call One-based number of the event write that fails with EIO, or -1 for none.
++   * @return Each operation's status and the events written.
++   */
++  LinuxTouchStepsResult linux_uinput_touchscreen_steps_fake(const std::vector<LinuxTouchStep> &steps, int fail_write_call);
++
++  /**
 +   * @brief Run pen tablet operations on a fake device whose writes can fail.
 +   *
 +   * @param steps Operations in order; each runs even when an earlier one failed.
@@ -544,10 +581,10 @@ index 6f1ad16..726c218 100644
     * @brief Submit pen tablet events after close.
     *
 diff --git a/tests/fixtures/linux_backend_test_hooks.cpp b/tests/fixtures/linux_backend_test_hooks.cpp
-index ee5fe61..4f3d924 100644
+index ee5fe61..6c6f01d 100644
 --- a/tests/fixtures/linux_backend_test_hooks.cpp
 +++ b/tests/fixtures/linux_backend_test_hooks.cpp
-@@ -1676,6 +1676,64 @@ namespace lvh::detail::test {
+@@ -1676,6 +1676,80 @@ namespace lvh::detail::test {
      return {std::move(status), std::move(records)};
    }
  
@@ -591,6 +628,22 @@ index ee5fe61..4f3d924 100644
 +    auto records = read_input_events_until_eof(descriptors[0]);
 +    static_cast<void>(::close(descriptors[0]));
 +    return {std::move(status), std::move(records)};
++  }
++
++  LinuxTouchStepsResult linux_uinput_touchscreen_steps_fake(const std::vector<LinuxTouchStep> &steps, int fail_write_call) {
++    LinuxTestSyscalls syscalls;
++    syscalls.override_write = true;
++    syscalls.capture_input_events = true;
++    syscalls.fail_write_call = fail_write_call;
++    ScopedLinuxTestSyscalls scoped {syscalls};
++    UinputTouchscreen touchscreen {open_test_fd()};
++    LinuxTouchStepsResult result;
++    for (const auto &step : steps) {
++      result.statuses.push_back(step.release ? touchscreen.release_contact(step.contact.id, *step.release) : touchscreen.place_contact(step.contact));
++    }
++    static_cast<void>(touchscreen.close());
++    result.events = std::move(syscalls.written_input_events);
++    return result;
 +  }
 +
 +  LinuxPenStepsResult linux_uinput_pen_tablet_steps_fake(const std::vector<LinuxPenStep> &steps, int fail_write_call) {

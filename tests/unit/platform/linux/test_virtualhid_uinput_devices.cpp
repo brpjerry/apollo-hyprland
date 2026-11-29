@@ -556,6 +556,92 @@ TEST(VirtualHidUinputDevicesTest, ButtonWaitsForAnUnsyncedEntry) {
 }
 
 // Bugs caught: 0, False positives: 0
+TEST(VirtualHidUinputDevicesTest, CancelThatFailsKeepsTheContact) {
+  // The write that fails is the palm, before the contact's tracking id ends.
+  const auto clean = lvh::detail::test::linux_uinput_touchscreen_steps_fake({{.contact = contact(1)}, release(1, lvh::PointerTransition::cancel)}, -1);
+  const auto palm = std::ranges::find_if(clean.events, [](const auto &event) {
+    return event.type == EV_ABS && event.code == ABS_MT_TOOL_TYPE && event.value == MT_TOOL_PALM;
+  });
+  ASSERT_NE(palm, clean.events.end());
+  const auto failing_write = static_cast<int>(palm - clean.events.begin()) + 1;
+
+  const auto result = lvh::detail::test::linux_uinput_touchscreen_steps_fake(
+    {{.contact = contact(1)}, release(1, lvh::PointerTransition::cancel), release(1, lvh::PointerTransition::cancel)},
+    failing_write
+  );
+  ASSERT_EQ(result.statuses.size(), 3u);
+  EXPECT_FALSE(result.statuses[1].ok());
+  EXPECT_TRUE(result.statuses[2].ok()) << result.statuses[2].message();
+  // The retried cancel still finds the contact, and lifts it as a palm.
+  ASSERT_GE(result.events.size(), static_cast<std::size_t>(failing_write - 1));
+  const auto f = frames({result.events.begin() + failing_write - 1, result.events.end()});
+  ASSERT_EQ(f.size(), 1u);
+  EXPECT_GE(find(f[0], EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_PALM), 0);
+  EXPECT_GE(find(f[0], EV_ABS, ABS_MT_TRACKING_ID, -1), 0);
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(VirtualHidUinputDevicesTest, PenReturningAfterAPartialExitKeepsItsButton) {
+  using enum lvh::PenToolType;
+  using enum lvh::PointerTransition;
+  // The write that fails is the pen's release in the leave's frame; the button's release before it was written.
+  const auto clean = lvh::detail::test::linux_uinput_pen_tablet_steps_fake({tool_step(pen), button_step(lvh::PenButton::primary, true), tool_step(pen, leave)}, -1);
+  const auto tool_out = std::ranges::find_if(clean.events, [](const auto &event) {
+    return event.type == EV_KEY && event.code == BTN_TOOL_PEN && event.value == 0;
+  });
+  ASSERT_NE(tool_out, clean.events.end());
+  const auto failing_write = static_cast<int>(tool_out - clean.events.begin()) + 1;
+
+  // The same pen comes back with the button still held.
+  const auto result = lvh::detail::test::linux_uinput_pen_tablet_steps_fake(
+    {tool_step(pen), button_step(lvh::PenButton::primary, true), tool_step(pen, leave), tool_step(pen)},
+    failing_write
+  );
+  ASSERT_EQ(result.statuses.size(), 4u);
+  EXPECT_FALSE(result.statuses[2].ok());
+  EXPECT_TRUE(result.statuses[3].ok()) << result.statuses[3].message();
+  ASSERT_GE(result.events.size(), static_cast<std::size_t>(failing_write - 1));
+  const auto f = frames({result.events.begin() + failing_write - 1, result.events.end()});
+  // The exit is finished in its own frame, then the pen comes in with the button pressed again.
+  ASSERT_EQ(f.size(), 2u);
+  EXPECT_GE(find(f[0], EV_KEY, BTN_TOOL_PEN, 0), 0);
+  const auto tool_in = find(f[1], EV_KEY, BTN_TOOL_PEN, 1);
+  ASSERT_GE(tool_in, 0);
+  EXPECT_GT(find(f[1], EV_KEY, BTN_STYLUS, 1), tool_in);
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(VirtualHidUinputDevicesTest, ButtonReleasedDuringAnUnsyncedEntryEndsReleased) {
+  using enum lvh::PenToolType;
+  // Pressed before the pen comes in, so its entry presses it; that entry's SYN_REPORT fails.
+  const auto clean = lvh::detail::test::linux_uinput_pen_tablet_steps_fake({button_step(lvh::PenButton::primary, true), tool_step(pen)}, -1);
+  ASSERT_FALSE(clean.events.empty());
+  ASSERT_EQ(clean.events.back().type, EV_SYN);
+  const auto failing_sync = static_cast<int>(clean.events.size());
+  const auto last_stylus = [](const std::vector<LinuxInputEventRecord> &events) {
+    std::optional<std::int32_t> out;
+    for (const auto &event : events) {
+      if (event.type == EV_KEY && event.code == BTN_STYLUS) {
+        out = event.value;
+      }
+    }
+    return out;
+  };
+
+  // Released while the entry is pending, then the pen's next state completes the entry: the button ends up.
+  for (const auto next : {pen, eraser}) {
+    const auto result = lvh::detail::test::linux_uinput_pen_tablet_steps_fake(
+      {button_step(lvh::PenButton::primary, true), tool_step(pen), button_step(lvh::PenButton::primary, false), tool_step(next)},
+      failing_sync
+    );
+    ASSERT_EQ(result.statuses.size(), 4u);
+    EXPECT_FALSE(result.statuses[1].ok());
+    EXPECT_TRUE(result.statuses[3].ok()) << result.statuses[3].message();
+    EXPECT_EQ(last_stylus(result.events), std::optional<std::int32_t> {0}) << static_cast<int>(next);
+  }
+}
+
+// Bugs caught: 0, False positives: 0
 TEST(VirtualHidUinputDevicesTest, SequenceThatFillsThePipeFails) {
   // More events than the pipe holds: the device reports the failed write instead of blocking the test. A pipe
   // holds 16 pages by default, and every update writes at least its SYN_REPORT.
