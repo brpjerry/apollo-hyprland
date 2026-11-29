@@ -209,9 +209,10 @@ namespace proc {
 #endif
   }
 
-  launch_t resolve_launch(const std::string &command, const std::string &working_dir, const boost::process::v1::environment &env) {
+  launch_t resolve_launch(const std::string &command, const std::string &working_dir, const boost::process::v1::environment &env, bool elevated) {
     launch_t launch {command, working_dir};
 #if defined(_WIN32) || defined(__APPLE__)
+    (void) elevated;
     if (working_dir.empty()) {
       launch.working_dir = find_working_directory(command, env);
     }
@@ -226,23 +227,23 @@ namespace proc {
       return launch;
     }
 
-    // Where relative names start from: the child's working directory, or Apollo's when it takes the program's.
-    std::error_code ec;
-    const auto base = working_dir.empty() ? std::filesystem::current_path(ec) : std::filesystem::absolute(working_dir, ec);
-    if (ec) {
-      BOOST_LOG(error) << "Unable to resolve the working directory for ["sv << command << "]: "sv << ec.message();
-      return launch;
-    }
+    // Relative names start from the child's working directory, or Apollo's when it takes the program's: an empty
+    // base leaves them relative to Apollo's, made absolute below only when needed.
+    const std::filesystem::path base {working_dir};
     const std::filesystem::path program {words->front()};
     std::filesystem::path found;
     if (program.has_parent_path()) {
       found = program.is_absolute() ? program : base / program;
     } else {
+      // Root never runs a program the app's PATH chose: an elevated command is looked up in the system's directories,
+      // as sudo's secure_path and pkexec would.
       std::vector<std::string> entries;
-      if (const auto path_var = env.find("PATH"); path_var != env.end()) {
+      const auto path_var = env.find("PATH");
+      if (!elevated && path_var != env.end()) {
         entries = path_var->to_vector();
       } else {
-        for (const auto dir : std::views::split(std::string_view {platf::command::default_search_path}, ':')) {
+        const std::string_view list = elevated ? platf::command::elevated_search_path : platf::command::default_search_path;
+        for (const auto dir : std::views::split(list, ':')) {
           entries.emplace_back(dir.begin(), dir.end());
         }
       }
@@ -255,11 +256,27 @@ namespace proc {
       // POSIX, which throws when an LC_* variable names a locale that is not installed.
       found = boost::process::v1::search_path(program.string(), dirs).string();
       if (found.empty()) {
-        BOOST_LOG(error) << "Unable to find executable ["sv << program.string() << "]. Is it in your PATH?"sv;
+        if (elevated) {
+          BOOST_LOG(error) << "Unable to find executable ["sv << program.string() << "] for an elevated command in "sv
+                           << platf::command::elevated_search_path << "; give its full path"sv;
+        } else {
+          BOOST_LOG(error) << "Unable to find executable ["sv << program.string() << "]. Is it in your PATH?"sv;
+        }
         return launch;
       }
     }
-    found = found.lexically_normal();
+    if (found.is_relative()) {
+      std::error_code ec;
+      found = std::filesystem::absolute(found, ec);
+      if (ec) {
+        BOOST_LOG(error) << "Unable to resolve the executable for ["sv << command << "]: "sv << ec.message();
+        return launch;
+      }
+    }
+    // Only cosmetic: after a symlink, `..` is the parent of its target, which removing it lexically would change.
+    if (std::ranges::find(found, "..") == found.end()) {
+      found = found.lexically_normal();
+    }
     BOOST_LOG(debug) << "Resolved target ["sv << program.string() << "] to path ["sv << found.string() << ']';
 
     words->front() = found.string();
@@ -678,7 +695,7 @@ namespace proc {
       }
 
       const auto command = prepare_command(cmd.do_cmd);
-      const auto launch = resolve_launch(command, _app.working_dir, _env);
+      const auto launch = resolve_launch(command, _app.working_dir, _env, cmd.elevated);
       boost::filesystem::path working_dir = launch.working_dir;
       BOOST_LOG(info) << "Executing Do Cmd: ["sv << command << "] elevated: " << cmd.elevated;
       auto child = platf::run_command(cmd.elevated, true, launch.command, working_dir, _env, _pipe.get(), ec, nullptr);
@@ -695,7 +712,7 @@ namespace proc {
 
     for (auto &cmd : _app.detached) {
       const auto command = prepare_command(cmd);
-      const auto launch = resolve_launch(command, _app.working_dir, _env);
+      const auto launch = resolve_launch(command, _app.working_dir, _env, _app.elevated);
       boost::filesystem::path working_dir = launch.working_dir;
       BOOST_LOG(info) << "Spawning ["sv << command << "] in ["sv << working_dir << ']';
       auto child = platf::run_command(_app.elevated, true, launch.command, working_dir, _env, _pipe.get(), ec, nullptr);
@@ -711,7 +728,7 @@ namespace proc {
       placebo = true;
     } else {
       const auto command = prepare_command(_app.cmd);
-      const auto launch = resolve_launch(command, _app.working_dir, _env);
+      const auto launch = resolve_launch(command, _app.working_dir, _env, _app.elevated);
       boost::filesystem::path working_dir = launch.working_dir;
       BOOST_LOG(info) << "Executing: ["sv << command << "] in ["sv << working_dir << ']';
       _process = platf::run_command(_app.elevated, true, launch.command, working_dir, _env, _pipe.get(), ec, &_process_group);
@@ -883,7 +900,7 @@ namespace proc {
             continue;
           }
 
-          const auto launch = resolve_launch(cmd.do_cmd, app_working_dir, _env);
+          const auto launch = resolve_launch(cmd.do_cmd, app_working_dir, _env, cmd.elevated);
           boost::filesystem::path working_dir = launch.working_dir;
           BOOST_LOG(info) << "Executing Resume Cmd: ["sv << cmd.do_cmd << "] elevated: " << cmd.elevated;
           auto child = platf::run_command(cmd.elevated, true, launch.command, working_dir, _env, nullptr, ec, nullptr);
@@ -937,7 +954,7 @@ namespace proc {
             continue;
           }
 
-          const auto launch = resolve_launch(cmd.undo_cmd, app_working_dir, _env);
+          const auto launch = resolve_launch(cmd.undo_cmd, app_working_dir, _env, cmd.elevated);
           boost::filesystem::path working_dir = launch.working_dir;
           BOOST_LOG(info) << "Executing Pause Cmd: ["sv << cmd.undo_cmd << "] elevated: " << cmd.elevated;
           auto child = platf::run_command(cmd.elevated, true, launch.command, working_dir, _env, nullptr, ec, nullptr);
@@ -988,7 +1005,7 @@ namespace proc {
       }
 
       const auto command = prepare_command(cmd.undo_cmd);
-      const auto launch = resolve_launch(command, _app.working_dir, _env);
+      const auto launch = resolve_launch(command, _app.working_dir, _env, cmd.elevated);
       boost::filesystem::path working_dir = launch.working_dir;
       BOOST_LOG(info) << "Executing Undo Cmd: ["sv << command << ']';
       auto child = platf::run_command(cmd.elevated, true, launch.command, working_dir, _env, _pipe.get(), ec, nullptr);

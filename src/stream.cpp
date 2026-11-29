@@ -689,7 +689,7 @@ namespace stream {
     for (const auto &cmd : cmd_list) {
       std::error_code ec;
       auto env = proc::proc.get_env();
-      const auto launch = proc::resolve_launch(cmd.cmd, {}, env);
+      const auto launch = proc::resolve_launch(cmd.cmd, {}, env, cmd.elevated);
       boost::filesystem::path working_dir = launch.working_dir;
       BOOST_LOG(info) << "Spawning client "sv << kind << " command ["sv << cmd.cmd << "] in ["sv << working_dir << ']';
       auto child = platf::run_command(cmd.elevated, true, launch.command, working_dir, env, nullptr, ec, nullptr);
@@ -1368,7 +1368,7 @@ namespace stream {
         auto exec_thread = std::thread([&cmd]{
           std::error_code ec;
           auto env = proc::proc.get_env();
-          const auto launch = proc::resolve_launch(cmd.cmd_val, {}, env);
+          const auto launch = proc::resolve_launch(cmd.cmd_val, {}, env, cmd.elevated);
           boost::filesystem::path working_dir = launch.working_dir;
           auto child = platf::run_command(cmd.elevated, true, launch.command, working_dir, env, nullptr, ec, nullptr);
 

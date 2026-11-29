@@ -24,6 +24,12 @@ namespace platf::command {
    */
   constexpr const char *default_search_path = "/usr/local/bin:/usr/bin:/bin";
 
+  /**
+   * @brief The programs searched for an elevated command's bare program name, whatever the app's PATH says (as sudo's
+   *        secure_path does).
+   */
+  constexpr const char *elevated_search_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
   enum class elevation_e {
     pkexec,  ///< `pkexec`: authorization through the polkit agent.
     sudo,  ///< `sudo -n`: never prompts; needs a sudoers rule without a password.

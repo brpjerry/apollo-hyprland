@@ -277,12 +277,16 @@ namespace proc {
    * commands that cannot be split are left as they are. Elsewhere only the working directory is filled in
    * (find_working_directory()).
    *
+   * An elevated command's bare program name is looked up in platf::command::elevated_search_path, never in the app's
+   * PATH, so root does not run a program the app's environment chose.
+   *
    * @param command The command line, after prepare_command().
    * @param working_dir The configured working directory, or empty to use the program's.
    * @param env The child's environment.
+   * @param elevated Whether the command runs as root.
    * @return The command and the directory to run it in.
    */
-  launch_t resolve_launch(const std::string &command, const std::string &working_dir, const boost::process::v1::environment &env);
+  launch_t resolve_launch(const std::string &command, const std::string &working_dir, const boost::process::v1::environment &env, bool elevated = false);
 
   /**
    * @brief Calculate a stable id based on name and image data

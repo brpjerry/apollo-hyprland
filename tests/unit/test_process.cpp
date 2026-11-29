@@ -29,6 +29,9 @@
 #endif
 
 // local includes
+#ifdef __linux__
+  #include <src/platform/linux/command.h>
+#endif
 #include <src/process.h>
 #include <src/utility.h>
 
@@ -284,13 +287,17 @@ TEST(ProcessTest, LaunchRunsTheProgramItInferredTheDirectoryFrom) {
   // name sits in a later entry. Looking it up again from the inferred directory (bin/bin) would run that copy.
   auto dir_template = (fs::temp_directory_path() / "sunshine-launch-XXXXXX").string();  // NOSONAR(cpp:S5443): mkdtemp creates a private unique directory.
   ASSERT_NE(mkdtemp(dir_template.data()), nullptr);
-  const fs::path root {dir_template};
+  // As the current directory reports it, also when TMPDIR goes through a symlink.
+  const auto root = fs::canonical(dir_template);
   const auto original_dir = fs::current_path();
   const auto cleanup = util::fail_guard([&]() {
     fs::current_path(original_dir);
     std::error_code ec;
     fs::remove_all(root, ec);
   });
+  const auto quoted = [](const std::vector<std::string> &argv) {
+    return platf::command::to_string(argv);
+  };
   const auto write_program = [](const fs::path &path, int exit_code) {
     fs::create_directories(path.parent_path());
     std::ofstream(path) << "#!/bin/sh\nexit " << exit_code << "\n";
@@ -304,7 +311,7 @@ TEST(ProcessTest, LaunchRunsTheProgramItInferredTheDirectoryFrom) {
   env["PATH"] = "bin:" + (root / "installed").string();
   const auto launch = proc::resolve_launch("start-game --fullscreen", "", env);
   EXPECT_EQ(launch.working_dir, boost::filesystem::path((root / "bin").string()));
-  EXPECT_EQ(launch.command, (root / "bin" / "start-game").string() + " --fullscreen");
+  EXPECT_EQ(launch.command, quoted({(root / "bin" / "start-game").string(), "--fullscreen"}));
 
   boost::filesystem::path working_dir = launch.working_dir;
   std::error_code ec;
@@ -316,11 +323,109 @@ TEST(ProcessTest, LaunchRunsTheProgramItInferredTheDirectoryFrom) {
   // With a configured directory, relative entries start there; URLs are left alone.
   fs::create_directories(root / "game");
   write_program(root / "game" / "bin" / "start-game", 9);
-  EXPECT_EQ(proc::resolve_launch("start-game", "game", env).command, (root / "game" / "bin" / "start-game").string());
+  EXPECT_EQ(proc::resolve_launch("start-game", "game", env).command, quoted({(root / "game" / "bin" / "start-game").string()}));
   EXPECT_EQ(proc::resolve_launch("start-game", "game", env).working_dir, boost::filesystem::path("game"));
-  EXPECT_EQ(proc::resolve_launch("./bin/start-game", "", env).command, (root / "bin" / "start-game").string());
+  EXPECT_EQ(proc::resolve_launch("./bin/start-game", "", env).command, quoted({(root / "bin" / "start-game").string()}));
   EXPECT_EQ(proc::resolve_launch("steam://rungameid/1", "", env).command, "steam://rungameid/1");
   EXPECT_TRUE(proc::resolve_launch("steam://rungameid/1", "", env).working_dir.empty());
+}
+
+namespace {
+  /**
+   * @brief A unique temporary directory, by its canonical path, removed with its contents on destruction.
+   */
+  struct launch_dir_t {
+    fs::path path;
+
+    launch_dir_t() {
+      auto dir_template = (fs::temp_directory_path() / "sunshine-launch-XXXXXX").string();  // NOSONAR(cpp:S5443): mkdtemp creates a private unique directory.
+      if (mkdtemp(dir_template.data())) {
+        path = fs::canonical(dir_template);
+      }
+    }
+
+    ~launch_dir_t() {
+      std::error_code ec;
+      fs::remove_all(path, ec);
+    }
+
+    launch_dir_t(const launch_dir_t &) = delete;
+    launch_dir_t &operator=(const launch_dir_t &) = delete;
+  };
+
+  /**
+   * @brief Write a shell script that exits with `exit_code`.
+   */
+  void write_exit_program(const fs::path &path, int exit_code) {
+    fs::create_directories(path.parent_path());
+    std::ofstream(path) << "#!/bin/sh\nexit " << exit_code << "\n";
+    fs::permissions(path, fs::perms::owner_all);
+  }
+}  // namespace
+
+// Bugs caught: 0, False positives: 0
+TEST(ProcessTest, ElevatedCommandsIgnoreTheAppsPath) {
+  // Root must not run a program the app's PATH chose: here a `sh` that shadows the system's.
+  launch_dir_t dir;
+  ASSERT_FALSE(dir.path.empty());
+  write_exit_program(dir.path / "bin" / "sh", 0);
+  boost::process::v1::environment env;
+  env["PATH"] = (dir.path / "bin").string();
+
+  const auto plain = platf::command::split(proc::resolve_launch("sh -c true", "", env).command);
+  ASSERT_TRUE(plain);
+  EXPECT_EQ(plain->front(), (dir.path / "bin" / "sh").string());
+
+  const auto elevated = platf::command::split(proc::resolve_launch("sh -c true", "", env, true).command);
+  ASSERT_TRUE(elevated);
+  const fs::path program {elevated->front()};
+  EXPECT_TRUE(program.is_absolute());
+  EXPECT_NE(program.parent_path(), dir.path / "bin");
+  EXPECT_NE(std::string {platf::command::elevated_search_path}.find(program.parent_path().string()), std::string::npos);
+
+  // Not in the system's directories: left as configured, for the elevated command to fail visibly.
+  write_exit_program(dir.path / "bin" / "apollo-only-in-app-path", 0);
+  EXPECT_EQ(proc::resolve_launch("apollo-only-in-app-path", "", env, true).command, "apollo-only-in-app-path");
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(ProcessTest, LaunchKeepsParentComponentsAfterASymlink) {
+  // `current` points into library/release: from there, ../bin is library/bin, not the fixture's bin.
+  launch_dir_t dir;
+  ASSERT_FALSE(dir.path.empty());
+  fs::create_directories(dir.path / "library" / "release");
+  write_exit_program(dir.path / "library" / "bin" / "start", 5);
+  fs::create_directory_symlink(dir.path / "library" / "release", dir.path / "current");
+
+  boost::process::v1::environment env;
+  env["PATH"] = "/usr/bin:/bin";
+  auto launch = proc::resolve_launch("../bin/start", (dir.path / "current").string(), env);
+  boost::filesystem::path working_dir = launch.working_dir;
+  std::error_code ec;
+  auto child = platf::run_command(false, true, launch.command, working_dir, env, nullptr, ec, nullptr);
+  ASSERT_FALSE(ec) << ec.message() << " running " << launch.command;
+  child.wait();
+  EXPECT_EQ(child.exit_code(), 5);
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(ProcessTest, AbsoluteProgramResolvesWithoutACurrentDirectory) {
+  // Apollo's own directory was deleted while it runs: an absolute program does not need it.
+  launch_dir_t dir;
+  ASSERT_FALSE(dir.path.empty());
+  write_exit_program(dir.path / "game" / "start", 0);
+  const auto original_dir = fs::current_path();
+  const auto restore = util::fail_guard([&]() {
+    fs::current_path(original_dir);
+  });
+  fs::create_directories(dir.path / "gone");
+  fs::current_path(dir.path / "gone");
+  fs::remove(dir.path / "gone");
+
+  boost::process::v1::environment env;
+  env["PATH"] = "/usr/bin:/bin";
+  const auto launch = proc::resolve_launch((dir.path / "game" / "start").string(), "", env);
+  EXPECT_EQ(launch.working_dir, boost::filesystem::path((dir.path / "game").string()));
 }
 #endif
 
