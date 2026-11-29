@@ -51,8 +51,13 @@ ssh_client() { ssh -p "$CLIENT_SSH_PORT" -o BatchMode=yes "$CLIENT" "$client_env
 log() { printf '[%(%T)T] %s\n' -1 "$*" | tee -a "$out/run.log"; }
 hypr() { hyprctl -i "$HYPRLAND_INSTANCE_SIGNATURE" "$@"; }
 
+# Quitting the app on the host ends whatever stream runs there: only once this run knows the stream is its own.
+can_quit_host=false
 cleanup() {
-  ssh_client "WAYLAND_DISPLAY=wayland-1 $CLIENT_BIN quit $HOST_IP >/dev/null 2>&1; systemctl --user stop apollo-latency-client 2>/dev/null" || true
+  if [[ "$can_quit_host" == true ]]; then
+    ssh_client "WAYLAND_DISPLAY=wayland-1 $CLIENT_BIN quit $HOST_IP >/dev/null 2>&1" || true
+  fi
+  ssh_client 'systemctl --user stop apollo-latency-client 2>/dev/null' || true
   systemctl --user stop apollo-latency-sync apollo-latency-reactor 2>/dev/null || true
 }
 # The reactor goes on the stream's output, found as the one Apollo output that appears: refuse to start when one is
@@ -64,7 +69,7 @@ if [[ "$(hypr -j monitors | jq -r "$stream_outputs | length")" != 0 ]]; then
 fi
 trap cleanup EXIT
 
-stream_args=(stream "$HOST_IP" "$APP" --resolution "$RES" --fps "$FPS" --display-mode fullscreen --quit-after --no-performance-overlay "$@")
+stream_args=(stream "$HOST_IP" "$APP" --resolution "$RES" --fps "$FPS" --display-mode fullscreen --no-performance-overlay "$@")
 printf '%s\n' "client: $CLIENT_BIN ${stream_args[*]}" > "$out/config.txt"
 env | grep -E '^(RES|FPS|DURATION|APP|PROBE_REGION|PHASES|REACTOR_EXTRA|PROBE_EXTRA)=' >> "$out/config.txt" || true
 
@@ -113,8 +118,7 @@ if ! stream_window | jq -e '.fullscreen > 0' >/dev/null 2>&1; then
   # client's Hyprland, so a window that closed, a focus that failed or moved meanwhile cannot get another window
   # fullscreened. Hyprland judges the dispatchers: eval replies `ok` only if all of it ran. A hyprlang client has no
   # eval (fullscreen the stream window by hand before the run there).
-  # shellcheck disable=SC2059 # CLIENT_FOCUS is the format
-  focus="$(printf "$CLIENT_FOCUS" "$window")"
+  focus="${CLIENT_FOCUS//%s/$window}"
   lua="hl.dispatch($focus); local w = hl.get_active_window(); if not w or (w.address ~= '$window' and '0x' .. w.address ~= '$window') then error('the stream window did not take focus') end; hl.dispatch($CLIENT_FULLSCREEN)"
   if ! reply="$(ssh_client "hyprctl eval $(printf '%q' "$lua")")" || [[ "$reply" != ok ]]; then
     log "could not fullscreen the client stream window $window (${reply:-no reply}); with hyprlang, fullscreen it before the run"
@@ -129,6 +133,7 @@ ssh_client 'echo "client vrr=$(hyprctl getoption misc:vrr | head -1) direct_scan
 # Let the stream settle (encoder warm-up, first IDR).
 timeout 3 tail -f /dev/null || true
 check_one_stream_output
+can_quit_host=true
 
 systemctl --user reset-failed apollo-latency-sync 2>/dev/null || true
 systemd-run --user --quiet --collect --unit=apollo-latency-sync python3 "$here/clocksync.py" server
@@ -167,7 +172,9 @@ for phase in $PHASES; do
 done
 
 log "stopping stream"
-ssh_client "WAYLAND_DISPLAY=wayland-1 $CLIENT_BIN quit $HOST_IP >/dev/null 2>&1" || true
+if ssh_client "WAYLAND_DISPLAY=wayland-1 $CLIENT_BIN quit $HOST_IP >/dev/null 2>&1"; then
+  can_quit_host=false
+fi
 for _ in $(seq 1 50); do ssh_client 'systemctl --user is-active --quiet apollo-latency-client' || break; timeout 0.2 tail -f /dev/null || true; done
 ssh_client 'journalctl --user -u apollo-latency-client --no-pager -o cat --since "-15min"' > "$out/client.log" 2>&1 || true
 log "done: $out"
