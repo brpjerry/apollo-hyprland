@@ -546,9 +546,7 @@ namespace wl {
       return "the output was removed"sv;
     }
     // Half of an update says nothing yet: a new mode may come with a new logical size, a resize with a move.
-    if (std::ranges::any_of(interface.monitors, [](const auto &m) {
-          return !m->removed && m->updating;
-        })) {
+    if (monitor.updating) {
       return std::nullopt;
     }
     if (now.mode_width != before.mode_width || now.mode_height != before.mode_height || monitor.refresh_mhz != watch.refresh_mhz) {
@@ -562,6 +560,12 @@ namespace wl {
     }
     if (now.logical_x != before.logical_x || now.logical_y != before.logical_y) {
       return "the output moved"sv;
+    }
+    // The bounds depend on every output; one of them halfway through an update would give a passing rectangle.
+    if (std::ranges::any_of(interface.monitors, [](const auto &m) {
+          return !m->removed && m->updating;
+        })) {
+      return std::nullopt;
     }
     if (current_layout(interface) != watch.layout) {
       return "the output layout changed"sv;

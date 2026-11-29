@@ -705,6 +705,33 @@ TEST(WaylandOutputWatchTest, MoveIsAChange) {
 }
 
 // Bugs caught: 0, False positives: 0
+TEST(WaylandOutputWatchTest, UpdateOfAnotherOutputDoesNotHideAChangeOfTheCapturedOne) {
+  two_outputs_t outputs;
+  // The other output is halfway through an update (its done event is still to come).
+  outputs.other().updating = true;
+  describe(outputs.captured(), {.refresh_mhz = 59940});
+  EXPECT_EQ(outputs.change(), "the output's mode changed");
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(WaylandOutputWatchTest, LayoutWaitsForEveryOutputToFinishItsUpdate) {
+  two_outputs_t outputs;
+  outputs.other().updating = true;
+  describe(outputs.other(), {.x = 1920, .width = 2560, .height = 1440, .logical_width = 2560, .logical_height = 1440});
+  outputs.other().updating = true;
+  EXPECT_FALSE(outputs.change());
+  outputs.other().updating = false;
+  EXPECT_EQ(outputs.change(), "the output layout changed");
+
+  // The captured output's own half update waits too.
+  outputs.watch = wl::watch_output(outputs.interface, outputs.captured());
+  outputs.captured().updating = true;
+  describe(outputs.captured(), {.refresh_mhz = 30000});
+  outputs.captured().updating = true;
+  EXPECT_FALSE(outputs.change());
+}
+
+// Bugs caught: 0, False positives: 0
 TEST(WaylandOutputWatchTest, LayoutChangeOfAnotherOutputIsAChange) {
   two_outputs_t outputs;
   describe(outputs.other(), {.x = 1920, .width = 2560, .height = 1440, .logical_width = 2560, .logical_height = 1440});

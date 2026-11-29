@@ -271,9 +271,6 @@ namespace wl {
         return -1;
       }
       output = interface.monitors[*index]->output;
-      watch = watch_output(interface, *interface.monitors[*index]);
-      // Matched to a fractional refresh rate of the output.
-      delay = capture_interval(config, interface.monitors[*index]->refresh_mhz);
 
       // HDR state and metadata of the output. Without wp-color-management the output is treated as SDR.
       color.open(output_names(interface)[*index]);
@@ -289,6 +286,11 @@ namespace wl {
 
       // The buffer size is in hardware pixels, in the orientation the compositor delivers frames.
       apply_output_geometry(*this, interface, *index, extent_t {(int) pool.spec.width, (int) pool.spec.height});
+      // Taken with the geometry, after the session opened: events dispatched while it opened (an output added,
+      // a mode set) are in both, so the touch port and the watch start from the same layout.
+      watch = watch_output(interface, *interface.monitors[*index]);
+      // Matched to a fractional refresh rate of the output.
+      delay = capture_interval(config, interface.monitors[*index]->refresh_mhz);
 
       BOOST_LOG(info) << "Capturing with ext-image-copy-capture into "sv << (pool.spec.shm ? "shared memory"sv : "dma-bufs"sv)
                       << " (format "sv << util::hex(pool.spec.format).to_string_view() << ')';
