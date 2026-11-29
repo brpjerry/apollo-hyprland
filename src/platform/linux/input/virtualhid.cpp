@@ -12,6 +12,7 @@
 #include <map>
 #include <unistd.h>
 #include <memory>
+#include <optional>
 #include <utility>
 
 // platform includes
@@ -175,6 +176,26 @@ namespace platf {
       abs_input::output_binder_t touch_binder;  ///< Binds the touch screen to the streamed output.
       abs_input::output_binder_t pen_binder;  ///< Binds the pen tablet to the streamed output.
     };
+
+    /**
+     * @brief The tool a pen tablet has in proximity, from the last state it accepted.
+     * @param state Last state the device accepted (a new device's default state is a pen in proximity, which it
+     *              leaves harmlessly if asked to).
+     * @return LI_TOOL_TYPE_PEN or LI_TOOL_TYPE_ERASER, or nullopt when the tool left or is not one of those.
+     */
+    std::optional<std::uint8_t> device_pen_tool(const lvh::PenToolState &state) {
+      if (state.transition == lvh::PointerTransition::leave || state.transition == lvh::PointerTransition::cancel) {
+        return std::nullopt;
+      }
+      switch (state.tool) {
+        case lvh::PenToolType::pen:
+          return LI_TOOL_TYPE_PEN;
+        case lvh::PenToolType::eraser:
+          return LI_TOOL_TYPE_ERASER;
+        default:
+          return std::nullopt;
+      }
+    }
 
     /**
      * @brief Log a failed libvirtualhid operation.
@@ -417,18 +438,18 @@ namespace platf {
       return;
     }
 
-    auto next_state = raw.pen_state;
-    auto event = touch_pen::pen_event(pen, next_state);
-    if (touch_pen::pen_tool_changes(raw.pen_state, next_state)) {
+    // The client's tool is remembered even if this event is dropped, so a later event without a tool retries the swap.
+    auto event = touch_pen::pen_event(pen, raw.pen_state);
+    const auto device = context.pen->last_submitted_tool();
+    if (touch_pen::pen_tool_changes(device_pen_tool(device), raw.pen_state)) {
       // Take the old tool out first, so the event's button changes go to the new tool only.
-      auto leave = context.pen->last_submitted_tool();
+      auto leave = device;
       leave.transition = lvh::PointerTransition::leave;
       if (const auto status = context.pen->place_tool(leave); !status.ok()) {
         log_failure("take the libvirtualhid pen tool out of proximity"sv, status);
         return;
       }
     }
-    raw.pen_state = next_state;
     const auto port = device_port(raw.pen_binder, touch_port, event);
     virtualhid::pen_update(context, port, event);
   }

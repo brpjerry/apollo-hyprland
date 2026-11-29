@@ -58,14 +58,16 @@ namespace platf::touch_pen {
   pen_input_t pen_event(const pen_input_t &pen, pen_state_t &state);
 
   /**
-   * @brief Whether a pen event swaps the tool over the device (pen to eraser or back) while one stays in proximity.
+   * @brief Whether a pen event brings a tool other than the one the device has in proximity.
    * @details The old tool then has to leave before the event's button changes are submitted: libvirtualhid submits
-   *          them first, and would otherwise press a button on the old tool and again on the new one.
-   * @param before State before the event.
+   *          them first, and would otherwise press a button on the old tool and again on the new one. The device's
+   *          tool is what it last accepted, not what the client last asked for, so a leave or swap that failed is
+   *          tried again by the next event.
+   * @param device_tool LI_TOOL_TYPE_* the device last accepted in proximity, or nullopt when it has none.
    * @param after State after pen_event() applied the event.
-   * @return True when both states are in proximity with different tools.
+   * @return True when the event keeps a tool in proximity and it is not the device's.
    */
-  bool pen_tool_changes(const pen_state_t &before, const pen_state_t &after);
+  bool pen_tool_changes(std::optional<std::uint8_t> device_tool, const pen_state_t &after);
 
   /**
    * @brief Suffix for a client's device names, unique on the host, e.g. " (client 4242-3)".
