@@ -628,7 +628,9 @@ what it will admit after the reload with `firewall-cmd --permanent --zone=home -
 put a connection into a zone when it comes up (a VPN, say), so check each connection's zone too:
 
 ```bash
-nmcli -t -f NAME connection show | while IFS= read -r c; do echo "$c: $(nmcli -g connection.zone connection show "$c")"; done
+sudo nmcli -g UUID connection show | while IFS= read -r uuid; do
+  sudo nmcli -f connection.id,connection.uuid,connection.zone connection show uuid "$uuid"
+done
 ```
 
 ```bash
