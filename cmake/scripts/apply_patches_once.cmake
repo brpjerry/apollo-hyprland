@@ -22,8 +22,14 @@ set(_refetch "Delete the source and populate directories under _deps (or the CPM
 # Files the patches touch: both sides of their file headers, so a file a patch deletes ("+++ /dev/null") is included.
 set(_files "")
 foreach(_patch IN LISTS _patches)
-    file(STRINGS "${_patch}" _targets REGEX "^(--- a/|\\+\\+\\+ b/)")
+    file(STRINGS "${_patch}" _targets REGEX "^(--- \"?a/|\\+\\+\\+ \"?b/)")
     foreach(_target IN LISTS _targets)
+        # A quoted path (git's core.quotePath) or one with a semicolon (a CMake list separator) would be patched in the
+        # scratch tree but never copied back.
+        if(_target MATCHES "^(--- |\\+\\+\\+ )\"" OR _target MATCHES ";" OR NOT _target MATCHES "^(--- a/|\\+\\+\\+ b/)")
+            message(FATAL_ERROR "Unsupported path in ${_patch}: ${_target}. Regenerate the patch with "
+                    "git -c core.quotePath=false, and without semicolons in file names.")
+        endif()
         string(REGEX REPLACE "^(--- a/|\\+\\+\\+ b/)([^\t]*).*$" "\\2" _target "${_target}")
         list(APPEND _files "${_target}")
     endforeach()
@@ -96,16 +102,26 @@ if(_git_tree)
         endif()
     endforeach()
 
+    # A directory of its own for each run, never one that exists: the time alone can repeat (within a second, or a
+    # fixed SOURCE_DATE_EPOCH), and an earlier run's backup may be the only copy of some local work.
     string(TIMESTAMP _stamp "%Y%m%d-%H%M%S")
-    set(_backup "${CMAKE_CURRENT_SOURCE_DIR}-apollo-patch-backup/${_stamp}")
+    set(_backup "${CMAKE_CURRENT_SOURCE_DIR}-apollo-patch-backup/${_stamp}-${_suffix}")
+    while(EXISTS "${_backup}")
+        string(RANDOM LENGTH 12 _again)
+        set(_backup "${CMAKE_CURRENT_SOURCE_DIR}-apollo-patch-backup/${_stamp}-${_again}")
+    endwhile()
     set(_backed_up 0)
     # Keep a copy of a file about to be replaced, unless it is HEAD's (a fresh checkout).
     function(back_up file)
-        execute_process(COMMAND "${GIT_EXECUTABLE}" hash-object -- "${file}" OUTPUT_VARIABLE _have
-                OUTPUT_STRIP_TRAILING_WHITESPACE)
+        # The raw bytes (no clean filter or line-ending conversion), the same bytes the copy below replaces.
+        execute_process(COMMAND "${GIT_EXECUTABLE}" hash-object --no-filters -- "${file}" OUTPUT_VARIABLE _have
+                OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
         execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse -q --verify "HEAD:${file}" OUTPUT_VARIABLE _head
                 OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
         if(NOT _have STREQUAL _head)
+            if(EXISTS "${_backup}/${file}")
+                message(FATAL_ERROR "${_backup}/${file} exists already; not overwriting a backup.")
+            endif()
             get_filename_component(_dir "${_backup}/${file}" DIRECTORY)
             file(MAKE_DIRECTORY "${_dir}")
             file(COPY_FILE "${CMAKE_CURRENT_SOURCE_DIR}/${file}" "${_backup}/${file}")
