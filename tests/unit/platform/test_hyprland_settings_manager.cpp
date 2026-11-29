@@ -577,6 +577,29 @@ TEST(HyprlandSettingsManagerTest, RevertShowsTheActiveWorkspaceAfterMovingOthers
 }
 
 // Bugs caught: 0, False positives: 0
+TEST(HyprlandSettingsManagerTest, ApplyShowsTheTargetsWorkspaceAgainWithoutAWorkspaceList) {
+  // Disabling DP-3 hands its workspaces to HDMI-A-1, which then shows one of them; from then on the workspace query
+  // fails while monitors are still listed.
+  auto c = desk();
+  c->steal_active = true;
+  c->on_rule = [&](const monitor_rule_t &rule) {
+    if (rule.disabled == true) {
+      c->workspaces_unlisted = true;
+    }
+  };
+  auto p = std::make_shared<memory_persistence_t>();
+  settings_manager_t m {c, p, fast()};
+  ASSERT_EQ(m.applySettings(cfg("HDMI-A-1", Prep::EnsureOnlyDisplay)), ApplyResult::Ok);
+  EXPECT_EQ(out(*c, "HDMI-A-1").active_workspace, "2");
+
+  // If showing it fails, the apply is undone and retried instead of reported done.
+  c->workspaces_unlisted = false;
+  ASSERT_EQ(m.revertSettings(), RevertResult::Ok);
+  c->refuse_dispatch = true;
+  EXPECT_EQ(m.applySettings(cfg("HDMI-A-1", Prep::EnsureOnlyDisplay)), ApplyResult::ApiTemporarilyUnavailable);
+}
+
+// Bugs caught: 0, False positives: 0
 TEST(HyprlandSettingsManagerTest, RevertShowsAnActiveWorkspaceThatDisablingDestroyed) {
   auto c = desk();
   auto p = std::make_shared<memory_persistence_t>();

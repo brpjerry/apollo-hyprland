@@ -1085,12 +1085,18 @@ namespace hyprland::dd {
     }
 
     // Disabling monitors moves their workspaces and can move focus. The target keeps the workspace it showed (the
-    // virtual display's own workspace, see vdisplay_t::activate()) and gets focus back.
+    // virtual display's own workspace, see vdisplay_t::activate()) and gets focus back. Without a workspace list it
+    // is not known whether that workspace is gone, so it is shown anyway; if that fails the apply is retried rather
+    // than reported done on the wrong workspace.
     if (auto after = compositor_->layout()) {
       const auto *target_after = after->find(plan.target);
-      if (target_before && target_after && target_after->enabled && !target_before->active_workspace.empty() &&
-          target_after->active_workspace != target_before->active_workspace && after->find_workspace(target_before->active_workspace)) {
-        compositor_->show_workspace(plan.target, target_before->active_workspace);
+      if (target_before && target_after && target_after->enabled && !target_before->active_workspace.empty() && target_after->active_workspace != target_before->active_workspace && (!after->workspaces_listed || after->find_workspace(target_before->active_workspace))) {
+        if (!compositor_->show_workspace(plan.target, target_before->active_workspace)) {
+          BOOST_LOG(error) << "Hyprland display device: cannot show workspace "sv << target_before->active_workspace << " on "sv << plan.target
+                           << " again; reverting"sv;
+          std::ignore = revert(false);
+          return ApplyResult::ApiTemporarilyUnavailable;
+        }
       }
       if (target_after && target_after->enabled && !target_after->focused && (plan.focus_target || (target_before && target_before->focused))) {
         compositor_->focus_monitor(plan.target);
