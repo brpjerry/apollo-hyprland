@@ -804,11 +804,12 @@ namespace NVENC_NAMESPACE {
     }
 
     if (first_frame >= encoder_state.last_rfi_range.first && last_frame <= encoder_state.last_rfi_range.second) {
-      BOOST_LOG(debug) << "NvEnc: rfi request " << first_frame << "-" << last_frame << " already done";
-      return true;
+      // While the recovery frame is still to be encoded, this is the same request again. Once it has been sent, the
+      // client asking again lost it: only an IDR frame helps then.
+      BOOST_LOG(debug) << "NvEnc: rfi request " << first_frame << "-" << last_frame << " already done"
+                       << (encoder_state.rfi_needs_confirmation ? "" : ", recovery frame was lost, generating IDR");
+      return encoder_state.rfi_needs_confirmation;
     }
-
-    encoder_state.rfi_needs_confirmation = true;
 
     if (last_frame < first_frame) {
       BOOST_LOG(error) << "NvEnc: invaid rfi request " << first_frame << "-" << last_frame << ", generating IDR";
@@ -817,8 +818,6 @@ namespace NVENC_NAMESPACE {
 
     BOOST_LOG(debug) << "NvEnc: rfi request " << first_frame << "-" << last_frame << " expanding to last encoded frame " << encoder_state.last_encoded_frame_index;
     last_frame = encoder_state.last_encoded_frame_index;
-
-    encoder_state.last_rfi_range = {first_frame, last_frame};
 
     if (last_frame - first_frame + 1 >= encoder_params.ref_frames_in_dpb) {
       BOOST_LOG(debug) << "NvEnc: rfi request too large, generating IDR";
@@ -832,6 +831,9 @@ namespace NVENC_NAMESPACE {
       }
     }
 
+    // Only a range that was invalidated counts as done; the next encoded frame confirms it to the client.
+    encoder_state.last_rfi_range = {first_frame, last_frame};
+    encoder_state.rfi_needs_confirmation = true;
     return true;
   }
 

@@ -28,6 +28,7 @@ namespace {
     CUresult push_status = CUDA_SUCCESS;  ///< Status cuCtxPushCurrent() returns.
     CUresult sync_status = CUDA_SUCCESS;  ///< Status cuStreamSynchronize() returns.
     bool invalidation_cap = true;  ///< Whether the GPU reports reference picture invalidation.
+    bool multiple_refs_cap = true;  ///< Whether the GPU reports multiple reference frames.
     int context_depth = 0;  ///< Contexts pushed and not popped yet.
     int max_context_depth = 0;  ///< Deepest nesting seen.
     std::vector<CUcontext> pushed;  ///< Every context pushed.
@@ -85,8 +86,10 @@ namespace {
         case NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION:
           *value = fake.invalidation_cap ? 1 : 0;
           break;
-        case NV_ENC_CAPS_SUPPORT_INTRA_REFRESH:
         case NV_ENC_CAPS_SUPPORT_MULTIPLE_REF_FRAMES:
+          *value = fake.multiple_refs_cap ? 1 : 0;
+          break;
+        case NV_ENC_CAPS_SUPPORT_INTRA_REFRESH:
         case NV_ENC_CAPS_SUPPORT_YUV444_ENCODE:
           *value = 1;
           break;
@@ -297,6 +300,51 @@ TEST_F(NvencCudaTest, InvalidatesReferenceFramesInsteadOfRequestingAnIdrFrame) {
   EXPECT_FALSE(recovered.idr);
   EXPECT_TRUE(recovered.after_ref_frame_invalidation);
   EXPECT_EQ(fake.driver_calls_outside_context, 0);
+}
+
+// Bugs caught: 0, False positives: 0
+TEST_F(NvencCudaTest, ARepeatedRequestIsCoalescedUntilItsRecoveryFrameIsSent) {
+  const auto client = hevc_client();
+  fake_nvenc_cuda_t encoder {test_surface()};
+  ASSERT_TRUE(encoder.create_encoder({}, client, video::colorspace_from_client_config(client, false), platf::pix_fmt_e::nv12));
+  for (std::uint64_t frame = 1; frame <= 3; ++frame) {
+    ASSERT_FALSE(encoder.encode_frame(frame, frame == 1).data.empty());
+  }
+
+  ASSERT_TRUE(encoder.invalidate_ref_frames(2, 2));
+  // The same loss reported again before the recovery frame: nothing more to do.
+  EXPECT_TRUE(encoder.invalidate_ref_frames(2, 3));
+  EXPECT_EQ(fake.invalidated, (std::vector<std::uint64_t> {2, 3}));
+  EXPECT_TRUE(encoder.encode_frame(4, false).after_ref_frame_invalidation);
+
+  // Asked again after the recovery frame went out: the client lost it, so the caller has to send an IDR frame.
+  EXPECT_FALSE(encoder.invalidate_ref_frames(2, 2));
+}
+
+// Bugs caught: 0, False positives: 0
+TEST_F(NvencCudaTest, AFailedInvalidationIsNotRememberedAsDone) {
+  const auto client = hevc_client();
+  fake_nvenc_cuda_t encoder {test_surface()};
+  ASSERT_TRUE(encoder.create_encoder({}, client, video::colorspace_from_client_config(client, false), platf::pix_fmt_e::nv12));
+  for (std::uint64_t frame = 1; frame <= 20; ++frame) {
+    ASSERT_FALSE(encoder.encode_frame(frame, frame == 1).data.empty());
+  }
+
+  // More frames than the reference buffer holds: an IDR frame instead.
+  EXPECT_FALSE(encoder.invalidate_ref_frames(2, 2));
+  EXPECT_FALSE(encoder.encode_frame(21, false).after_ref_frame_invalidation);
+  // A later loss inside that range is not "already done".
+  EXPECT_TRUE(encoder.invalidate_ref_frames(20, 20));
+  EXPECT_EQ(fake.invalidated, (std::vector<std::uint64_t> {20, 21}));
+}
+
+// Bugs caught: 0, False positives: 0
+TEST_F(NvencCudaTest, NoInvalidationWithoutMultipleReferenceFrames) {
+  fake.multiple_refs_cap = false;
+  const auto client = hevc_client();
+  fake_nvenc_cuda_t encoder {test_surface()};
+  ASSERT_TRUE(encoder.create_encoder({}, client, video::colorspace_from_client_config(client, false), platf::pix_fmt_e::nv12));
+  EXPECT_FALSE(encoder.supports_ref_frame_invalidation());
 }
 
 // Bugs caught: 0, False positives: 0
