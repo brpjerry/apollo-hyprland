@@ -248,7 +248,7 @@ namespace {
       wl_resource_post_event(self.frame_resource, 0, self.shm_format, self.width, self.height, self.stride);
       // linux_dmabuf and buffer_done exist since version 3.
       if (self.advertise_dmabuf && version >= 3) {
-        wl_resource_post_event(self.frame_resource, 5, DRM_FORMAT_XRGB8888, self.width, self.height);
+        wl_resource_post_event(self.frame_resource, 5, self.dmabuf_format, self.width, self.height);
       }
       if (!self.hold_buffer_done && version >= 3) {
         wl_resource_post_event(self.frame_resource, 6);
@@ -344,6 +344,7 @@ namespace {
     std::uint32_t stride {12};  ///< Advertised padded row size.
     bool hold_buffer_done {false};  ///< Defer the allocation decision for the rejection test.
     std::uint32_t shm_format {WL_SHM_FORMAT_XRGB8888};  ///< SHM format the compositor offers.
+    std::uint32_t dmabuf_format {DRM_FORMAT_XRGB8888};  ///< DMA-BUF format the compositor offers.
     bool advertise_dmabuf {false};  ///< Attempt real GBM initialization before falling back.
     bool accept_dmabuf {false};  ///< Accept buffer construction but reject the later copy.
     bool blend_cursor {false};  ///< Cursor option of the most recently requested capture.
@@ -498,6 +499,31 @@ TEST_F(WaylandShmProtocolTest, AnUnusableShmFormatFailsInsteadOfReinitializing) 
   EXPECT_EQ(copies, 0);
   EXPECT_EQ(destroyed_frames, 1);
   EXPECT_EQ(capture->status, wl::dmabuf_t::FAILED);
+}
+
+// Bugs caught: 0, False positives: 0
+TEST_F(WaylandShmProtocolTest, AnUnusableShmOfferOnAWorkingStreamReinitializes) {
+  // The stream worked; then only an unusable SHM offer is left (e.g. the fallback after a dma-buf copy failure). A
+  // reopened display can get its working buffers back, so this must not end the stream.
+  start();
+  complete();
+  ASSERT_EQ(capture->status, wl::dmabuf_t::READY);
+  shm_format = WL_SHM_FORMAT_RGB565;
+  start();
+  EXPECT_EQ(capture->status, wl::dmabuf_t::REINIT);
+}
+
+// Bugs caught: 0, False positives: 0
+TEST_F(WaylandShmProtocolTest, AFailedGbmAllocationWithoutShmReinitializes) {
+  // A format GBM can't allocate, and no SHM to fall back to. GBM failures can be temporary (on a GPU-less runner GBM
+  // can't even start): reopen and try again rather than end the stream.
+  advertise_dmabuf = true;
+  dmabuf_format = 0;
+  capture->listen(connection.manager, connection.dmabuf, nullptr, nullptr, connection.output);
+  ASSERT_TRUE(sync());
+  ASSERT_TRUE(sync());
+  EXPECT_EQ(copies, 0);
+  EXPECT_EQ(capture->status, wl::dmabuf_t::REINIT);
 }
 
 // Bugs caught: 0, False positives: 0

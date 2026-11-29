@@ -740,12 +740,13 @@ namespace wl {
   void dmabuf_t::create_and_copy_shm(zwlr_screencopy_frame_v1 *frame) {
     auto needed = shm_buffer_size(shm_info.format, shm_info.width, shm_info.height, shm_info.stride);
     if (!needed) {
-      // A format this capture can't convert (e.g. RGB565), or a size no wl_shm pool can hold: a reopened display
-      // would be offered the same, so stop instead of reinitializing over and over.
+      // A format this capture can't convert (e.g. RGB565), or a size no wl_shm pool can hold. On a capture that never
+      // worked a reopened display would be offered the same, so it stops; one that worked (e.g. a dma-buf stream whose
+      // copy just failed) reopens and can get its dma-bufs back.
       BOOST_LOG(error) << "[wayland] Unusable SHM buffer: format 0x"sv << std::hex << shm_info.format << std::dec << ", "sv
                        << shm_info.width << 'x' << shm_info.height << " stride "sv << shm_info.stride;
       zwlr_screencopy_frame_v1_destroy(frame);
-      status = FAILED;
+      status = mismatch_status();
       return;
     }
     if (!init_shm(*needed)) {
@@ -1010,7 +1011,7 @@ namespace wl {
         return;
       }
 
-      // GBM allocation is not going to start working later on, so stop retrying it
+      // Don't retry GBM on this display; a reopened one tries again
       gbm_failed = true;
       cleanup_gbm();
 
@@ -1020,17 +1021,18 @@ namespace wl {
         return;
       }
 
-      // GBM allocation won't start working on a reopened display either.
+      // GBM allocation and export failures can be temporary (e.g. memory pressure): reopen and try again.
       BOOST_LOG(error) << "[wayland] DMA-BUF capture failed and no SHM fallback is available"sv;
       zwlr_screencopy_frame_v1_destroy(frame);
-      status = FAILED;
+      status = REINIT;
     } else if (shm_info.supported && shm.interface) {
       create_and_copy_shm(frame);
     } else {
-      // E.g. dma-bufs refused (an EGL display that can't import them) and no SHM: the same again after a reopen.
+      // E.g. dma-bufs refused (an EGL display that can't import them) and no SHM: the same again after a reopen, unless
+      // the capture worked before and something changed.
       BOOST_LOG(error) << "[wayland] No supported buffer types"sv;
       zwlr_screencopy_frame_v1_destroy(frame);
-      status = FAILED;
+      status = mismatch_status();
     }
   }
 
@@ -1129,6 +1131,7 @@ namespace wl {
     zwlr_screencopy_frame_v1_destroy(frame);
     pending_copy = nullptr;
     status = READY;
+    had_frame = true;
   }
 
   // Failed callback
@@ -1171,6 +1174,7 @@ namespace wl {
     get_next_frame()->destroy();
 
     status = READY;
+    had_frame = true;
     return true;
   }
 

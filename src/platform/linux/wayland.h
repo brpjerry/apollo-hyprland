@@ -633,6 +633,17 @@ namespace wl {
     const std::map<std::uint32_t, std::vector<std::uint64_t>> *encoder_modifiers {nullptr};  ///< Optional encoder modifiers for intersection.
     bool prefer_linear_copy {false};  ///< Allocate linear copy buffers for cross-GPU encode import.
     bool gbm_failed {false};  ///< Stay on SHM after DMA-BUF allocation, import or copy fails.
+    bool had_frame {false};  ///< A frame was captured: the stream worked, so later failures are worth a reopen.
+
+    /**
+     * @brief Status for a buffer mismatch: FAILED on a capture that never produced a frame (a reopened display would
+     *        be offered the same), REINIT on one that worked (something changed, and a reopen can recover).
+     *
+     * @return FAILED or REINIT.
+     */
+    status_e mismatch_status() const {
+      return had_frame ? REINIT : FAILED;
+    }
 
     struct {
       bool supported {false};
