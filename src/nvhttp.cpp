@@ -271,11 +271,13 @@ namespace nvhttp {
   std::unordered_set<std::string> pending_unpairs;
 
   /**
-   * @brief Whether the last save of the client state failed, so the state file may lack a change still in effect.
+   * @brief UUIDs of the clients whose enabled state changed since the last successful save (a disable in effect that
+   * a restart would undo).
    *
-   * Guarded by `client_auth_mutex()`.
+   * Every save writes the whole state, so a successful save of any change clears them. Guarded by
+   * `client_auth_mutex()`.
    */
-  bool client_state_unsaved = false;
+  std::unordered_set<std::string> unsaved_enabled_states;
 
   /**
    * @brief Write the current state to its backing store.
@@ -388,11 +390,10 @@ namespace nvhttp {
    */
   bool save_state() {
     if (!config::sunshine.flags[config::flag::FRESH_STATE] && !write_state()) {
-      client_state_unsaved = true;
       return false;
     }
-    client_state_unsaved = false;
     pending_unpairs.clear();
+    unsaved_enabled_states.clear();
     return true;
   }
 
@@ -2649,10 +2650,10 @@ namespace nvhttp {
         if (named_cert_p->uuid == uuid) {
           const bool was_enabled = named_cert_p->enabled;
           if (was_enabled == enabled) {
-            // Already in that state. When everything is saved, so is the state, and there is nothing to save (a request
-            // that also edits the settings saved it with them). Otherwise the state may be an unsaved disable: retry
-            // the save rather than confirm what a restart would undo.
-            change = {.applied = true, .saved = !client_state_unsaved || save_state()};
+            // Already in that state. Unless this client's state is still unsaved, the file holds it and there is nothing
+            // to save (a request that also edits the settings saved it with them). An unsaved disable is saved again
+            // rather than confirmed, as a restart would undo it.
+            change = {.applied = true, .saved = !unsaved_enabled_states.contains(named_cert_p->uuid) || save_state()};
             cert = named_cert_p->cert;
             break;
           }
@@ -2664,6 +2665,8 @@ namespace nvhttp {
             named_cert_p->enabled = was_enabled;
             rebuild_client_cert_chain();
             change.applied = false;
+          } else if (!change.saved) {
+            unsaved_enabled_states.insert(named_cert_p->uuid);
           }
           cert = named_cert_p->cert;
           break;
@@ -2724,7 +2727,7 @@ namespace nvhttp {
       client_root = {};
       cert_chain.clear();
       pending_unpairs.clear();
-      client_state_unsaved = false;
+      unsaved_enabled_states.clear();
     }
 
     std::string add_client(const std::string &name, std::string cert, bool enabled) {

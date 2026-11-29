@@ -8,10 +8,11 @@
 #include "../tests_common.h"
 
 // standard includes
+#include <algorithm>
 #include <atomic>
 #include <filesystem>
-#include <iterator>
 #include <fstream>
+#include <iterator>
 #include <thread>
 #include <tuple>
 #include <type_traits>
@@ -685,7 +686,8 @@ TEST_F(UnsavableClientStateTest, RepeatingAnUnsavedDisableRetriesItsSave) {
   EXPECT_FALSE(repeated.saved);
   expect_state_file_untouched();
 
-  // Once the file can be written, the repeat saves the disable.
+  // Once the file can be written, the repeat saves the disable: after a reload the client is still paired, and
+  // disabled.
   {
     std::ofstream out(state_file);
     out << "{}";
@@ -693,7 +695,34 @@ TEST_F(UnsavableClientStateTest, RepeatingAnUnsavedDisableRetriesItsSave) {
   EXPECT_TRUE(nvhttp::set_client_enabled(uuid, false));
   nvhttp::test_support::reset_client_state();
   nvhttp::test_support::reload_client_state();
+  const auto clients = nvhttp::get_all_clients();
+  const auto client = std::ranges::find_if(clients, [this](const auto &entry) {
+    return entry.at("uuid") == uuid;
+  });
+  ASSERT_NE(client, clients.end());
+  EXPECT_EQ(client->at("enabled"), false);
   EXPECT_FALSE(nvhttp::test_support::authorize_client_certificate(credentials.x509));
+}
+
+// Another client's unsaved disable says nothing about this client's state, which the file holds.
+// Bugs caught: 0, False positives: 0
+TEST_F(UnsavableClientStateTest, AnotherClientsUnsavedStateDoesNotFailARepeat) {
+  ASSERT_FALSE(nvhttp::set_client_enabled(uuid, false).saved);  // this client's disable is unsaved
+  EXPECT_TRUE(nvhttp::set_client_enabled(first_uuid, true));
+  expect_state_file_untouched();
+
+  // A successful save of anything writes the whole state, the unsaved disable included.
+  {
+    std::ofstream out(state_file);
+    out << "{}";
+  }
+  EXPECT_TRUE(nvhttp::set_client_enabled(first_uuid, false));
+  {
+    std::ofstream out(state_file);
+    out << "[1]";
+  }
+  EXPECT_TRUE(nvhttp::set_client_enabled(uuid, false));
+  expect_state_file_untouched();
 }
 
 // Bugs caught: 0, False positives: 0
