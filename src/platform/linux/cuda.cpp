@@ -1446,8 +1446,8 @@ namespace cuda {
   /**
    * @brief Native NVENC encode device: a CUDA converter renders each frame into memory that NVENC reads directly.
    *
-   * The converter is the same one FFmpeg's nvenc encoders use (GL interop for dma-bufs, CUDA kernels for system memory
-   * and NvFBC), writing into a frame of an FFmpeg CUDA frame pool that this device owns.
+   * The converter is the same one FFmpeg's nvenc encoders use, writing into a frame of an FFmpeg CUDA frame pool that this
+   * device owns: GL for dma-bufs and 10-bit system memory frames, CUDA kernels for 8-bit system memory frames and NvFBC.
    */
   class nvenc_cuda_device_t: public platf::nvenc_encode_device_t {
   public:

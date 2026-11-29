@@ -67,7 +67,13 @@ void free_frame(AVFrame *frame);
 using frame_t = util::safe_ptr<AVFrame, &free_frame>;
 
 namespace gl {
-  extern GladGLContext ctx;
+  /**
+   * @brief OpenGL functions and extension flags of the context current on this thread (loaded by egl::make_ctx()).
+   * @details One per thread: capture and encoding run on different threads, and with the system memory bridge on
+   *          different GPUs, so loading the encoder's context must not change the table capture is calling through.
+   *          GL objects must be used and destroyed on the thread whose context created them, as EGL requires anyway.
+   */
+  extern thread_local GladGLContext ctx;
 
   // glEGLImageTargetTexture2DOES (GL_OES_EGL_image) is not part of desktop GL —
   // it is a GLES extension that must be loaded manually via eglGetProcAddress.

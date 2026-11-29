@@ -2536,6 +2536,33 @@ TEST(NvencCudaSurfaceTest, AcceptsOnlyPlanesThatFollowEachOtherAtTheSamePitch) {
   EXPECT_FALSE(cuda::is_nvenc_surface(frame, 1));
 }
 
+namespace {
+  void fake_flush_capture() {}
+
+  void fake_flush_encoder() {}
+}  // namespace
+
+// Bugs caught: 0, False positives: 0
+TEST(GlFunctionTableTest, LoadingOnAnotherThreadLeavesThisThreadsTableAlone) {
+  // Capture (one GPU) and the encoder's GL converter (the CUDA GPU) load their contexts on different threads.
+  const auto saved_flush = gl::ctx.Flush;
+  const auto saved_flag = gl::ctx.EXT_memory_object_fd;
+  gl::ctx.Flush = &fake_flush_capture;
+  gl::ctx.EXT_memory_object_fd = 0;
+
+  std::thread encoder {[] {
+    EXPECT_EQ(gl::ctx.Flush, nullptr) << "a new thread starts without a context";
+    gl::ctx.Flush = &fake_flush_encoder;
+    gl::ctx.EXT_memory_object_fd = 1;
+  }};
+  encoder.join();
+
+  EXPECT_EQ(gl::ctx.Flush, &fake_flush_capture);
+  EXPECT_EQ(gl::ctx.EXT_memory_object_fd, 0);
+  gl::ctx.Flush = saved_flush;
+  gl::ctx.EXT_memory_object_fd = saved_flag;
+}
+
 // Bugs caught: 0, False positives: 0
 TEST(GlViewportTest, CentersAScaledImageWithEqualBorders) {
   // A 4:3 desktop in a 16:9 stream: pillarboxed, 240 pixels on each side.

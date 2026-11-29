@@ -56,9 +56,9 @@ extern "C" {
 using namespace std::literals;
 
 namespace gl {
-  GladGLContext ctx;  ///< Loaded OpenGL function table for the active context.
+  thread_local GladGLContext ctx;  ///< OpenGL functions of the context current on this thread.
 
-  static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC egl_image_target_texture_2d_fn = nullptr;
+  static thread_local PFNGLEGLIMAGETARGETTEXTURE2DOESPROC egl_image_target_texture_2d_fn = nullptr;
 
   /**
    * @brief Bind an EGL image to the current OpenGL texture target.
