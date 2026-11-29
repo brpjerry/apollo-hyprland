@@ -515,6 +515,18 @@ namespace egl {
         return nullptr;
     }
 
+    // Opened under the loader's lock: another thread's first load must not rewrite eglInitialize() and friends while
+    // this one calls them (see egl_loader_t).
+    static egl_loader_t loader {
+      [](EGLDisplay initialized) {
+        return gladLoaderLoadEGL(initialized);
+      },
+      [] {
+        return eglCreateImage && eglDestroyImage && eglQueryDmaBufFormatsEXT && eglQueryDmaBufModifiersEXT;
+      }
+    };
+    const auto lock = loader.lock();
+
     // Initialize EGL with the selected platform and its native display handle.
     EGLDisplay raw_display = EGL_NO_DISPLAY;
 
@@ -560,11 +572,7 @@ namespace egl {
       }
     }
 
-    // Once per process: capture may be calling EGL on another thread (see egl_loader_t).
-    static egl_loader_t loader {[](EGLDisplay initialized) {
-      return gladLoaderLoadEGL(initialized);
-    }};
-    if (!loader.ensure_loaded(display.get())) {
+    if (!loader.ensure_loaded(display.get(), lock)) {
       BOOST_LOG(error) << "Failed to load EGL for an initialized display"sv;
       return nullptr;
     }
@@ -775,6 +783,10 @@ namespace egl {
    * @return Imported RGB image, or empty when import fails.
    */
   std::optional<rgb_t> import_source(display_t::pointer egl_display, const surface_descriptor_t &xrgb) {
+    if (!eglCreateImage) {
+      BOOST_LOG(error) << "Couldn't import RGB Image: no EGL 1.5 eglCreateImage() (EGL 1.4 displays aren't supported)"sv;
+      return std::nullopt;
+    }
     auto attribs = surface_descriptor_to_egl_attribs(xrgb);
 
     rgb_t rgb {
@@ -884,6 +896,10 @@ namespace egl {
    * @return Imported NV12 image, or empty when import fails.
    */
   std::optional<nv12_t> import_target(display_t::pointer egl_display, std::array<file_t, nv12_img_t::num_fds> &&fds, const surface_descriptor_t &y, const surface_descriptor_t &uv) {
+    if (!eglCreateImage) {
+      BOOST_LOG(error) << "Couldn't import target image: no EGL 1.5 eglCreateImage() (EGL 1.4 displays aren't supported)"sv;
+      return std::nullopt;
+    }
     auto y_attribs = surface_descriptor_to_egl_attribs(y);
     auto uv_attribs = surface_descriptor_to_egl_attribs(uv);
 
@@ -936,6 +952,10 @@ namespace egl {
     const surface_descriptor_t &u,
     const surface_descriptor_t &v
   ) {
+    if (!eglCreateImage) {
+      BOOST_LOG(error) << "Couldn't import target image: no EGL 1.5 eglCreateImage() (EGL 1.4 displays aren't supported)"sv;
+      return std::nullopt;
+    }
     auto y_attribs = surface_descriptor_to_egl_attribs(y);
     auto u_attribs = surface_descriptor_to_egl_attribs(u);
     auto v_attribs = surface_descriptor_to_egl_attribs(v);

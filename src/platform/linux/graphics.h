@@ -6,7 +6,6 @@
 
 // standard includes
 #include <array>
-#include <atomic>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -513,11 +512,13 @@ namespace egl {
   };
 
   /**
-   * @brief Loads the EGL functions for initialized displays once, whichever thread gets there first.
-   * @details glad keeps EGL's function pointers in process-wide variables. Loading them again for every display (the
-   *          encoder's converter opens one while capture is calling eglCreateImage() on another thread) wrote them
-   *          while they were read. EGL's functions don't depend on the display, and every display make_display()
-   *          accepts has the extensions it needs, so the first successful load serves them all.
+   * @brief Serializes opening EGL displays and loading glad's EGL function pointers for them.
+   * @details glad keeps EGL's function pointers in process-wide variables, and loading them for a display writes all
+   *          of them. Loading for every display (the encoder's converter opens one while capture calls eglCreateImage()
+   *          on another thread) wrote them while they were read. Now displays are opened under one lock, and a display
+   *          loads only while a function displays need is still missing: once a display has provided all of them (EGL
+   *          1.5 core image functions and the dma-buf modifier queries), later displays use them as they are. A display
+   *          that lacks some (e.g. EGL 1.4) does not stop a later one from loading them.
    */
   class egl_loader_t {
   public:
@@ -527,35 +528,48 @@ namespace egl {
     using load_fn = std::function<int(EGLDisplay)>;
 
     /**
+     * @brief Function that reports whether every EGL function displays need is loaded.
+     */
+    using complete_fn = std::function<bool()>;
+
+    /**
      * @brief Create a loader.
      *
      * @param load Function that loads the EGL functions (gladLoaderLoadEGL).
+     * @param complete Whether the functions displays need are all loaded.
      */
-    explicit egl_loader_t(load_fn load):
-        load {std::move(load)} {
+    egl_loader_t(load_fn load, complete_fn complete):
+        load {std::move(load)},
+        complete {std::move(complete)} {
     }
 
     /**
-     * @brief Load the functions unless an earlier call did.
+     * @brief Lock to hold while a display is opened, initialized and loaded for.
+     *
+     * @return Held lock.
+     */
+    [[nodiscard]] std::unique_lock<std::mutex> lock() {
+      return std::unique_lock {mutex};
+    }
+
+    /**
+     * @brief Load the functions for a display unless every function displays need is loaded already.
      *
      * @param display Initialized display.
-     * @return True when the functions are loaded.
+     * @param held The lock from lock(), held by the caller.
+     * @return True when nothing was missing or the load succeeded.
      */
-    bool ensure_loaded(EGLDisplay display) {
-      if (loaded.load(std::memory_order_acquire)) {
-        return true;
+    bool ensure_loaded(EGLDisplay display, const std::unique_lock<std::mutex> &held) {
+      if (!held.owns_lock() || held.mutex() != &mutex) {
+        return false;
       }
-      std::scoped_lock lock {mutex};
-      if (!loaded.load(std::memory_order_relaxed) && load(display)) {
-        loaded.store(true, std::memory_order_release);
-      }
-      return loaded.load(std::memory_order_relaxed);
+      return complete() || load(display) != 0;
     }
 
   private:
     load_fn load;
+    complete_fn complete;
     std::mutex mutex;
-    std::atomic<bool> loaded {false};
   };
 
   /**
