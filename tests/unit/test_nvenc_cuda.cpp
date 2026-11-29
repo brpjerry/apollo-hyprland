@@ -339,6 +339,26 @@ TEST_F(NvencCudaTest, AFailedInvalidationIsNotRememberedAsDone) {
 }
 
 // Bugs caught: 0, False positives: 0
+TEST_F(NvencCudaTest, AnInvalidRangeGetsAnIdrFrameInsteadOfARecoveryFrame) {
+  const auto client = hevc_client();
+  fake_nvenc_cuda_t encoder {test_surface()};
+  ASSERT_TRUE(encoder.create_encoder({}, client, video::colorspace_from_client_config(client, false), platf::pix_fmt_e::nv12));
+  for (std::uint64_t frame = 1; frame <= 3; ++frame) {
+    ASSERT_FALSE(encoder.encode_frame(frame, frame == 1).data.empty());
+  }
+
+  // Frame 4 hasn't been encoded: nothing to invalidate, and the next frame must not claim to recover.
+  EXPECT_FALSE(encoder.invalidate_ref_frames(4, 4));
+  EXPECT_TRUE(fake.invalidated.empty());
+  EXPECT_FALSE(encoder.encode_frame(4, false).after_ref_frame_invalidation);
+
+  // A reversed range, even while an earlier recovery is pending, isn't taken as "already done".
+  ASSERT_TRUE(encoder.invalidate_ref_frames(3, 3));
+  EXPECT_FALSE(encoder.invalidate_ref_frames(4, 3));
+  EXPECT_EQ(fake.invalidated, (std::vector<std::uint64_t> {3, 4}));
+}
+
+// Bugs caught: 0, False positives: 0
 TEST_F(NvencCudaTest, NoInvalidationWithoutMultipleReferenceFrames) {
   fake.multiple_refs_cap = false;
   const auto client = hevc_client();

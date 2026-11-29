@@ -803,17 +803,19 @@ namespace NVENC_NAMESPACE {
       return false;
     }
 
+    // A reversed range, or one reaching frames not encoded yet, can't be invalidated: an IDR frame instead.
+    if (last_frame < first_frame || last_frame > encoder_state.last_encoded_frame_index) {
+      BOOST_LOG(error) << "NvEnc: invalid rfi request " << first_frame << "-" << last_frame << " (last encoded "
+                       << encoder_state.last_encoded_frame_index << "), generating IDR";
+      return false;
+    }
+
     if (first_frame >= encoder_state.last_rfi_range.first && last_frame <= encoder_state.last_rfi_range.second) {
       // While the recovery frame is still to be encoded, this is the same request again. Once it has been sent, the
       // client asking again lost it: only an IDR frame helps then.
       BOOST_LOG(debug) << "NvEnc: rfi request " << first_frame << "-" << last_frame << " already done"
                        << (encoder_state.rfi_needs_confirmation ? "" : ", recovery frame was lost, generating IDR");
       return encoder_state.rfi_needs_confirmation;
-    }
-
-    if (last_frame < first_frame) {
-      BOOST_LOG(error) << "NvEnc: invaid rfi request " << first_frame << "-" << last_frame << ", generating IDR";
-      return false;
     }
 
     BOOST_LOG(debug) << "NvEnc: rfi request " << first_frame << "-" << last_frame << " expanding to last encoded frame " << encoder_state.last_encoded_frame_index;

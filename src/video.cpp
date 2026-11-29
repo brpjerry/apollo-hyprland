@@ -1697,7 +1697,8 @@ namespace video {
 #endif
 
   static const std::vector encoders {
-#ifndef __APPLE__
+#if defined(_WIN32) || (defined(__linux__) && defined(SUNSHINE_BUILD_CUDA))
+    // Native NVENC on Linux needs the CUDA converters; without them it can only fail its probe.
     &nvenc,
 #endif
 #if !defined(_WIN32) && !defined(__APPLE__)

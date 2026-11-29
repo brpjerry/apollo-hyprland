@@ -689,11 +689,13 @@ namespace wl {
       hdr_frames = hwdevice_type == platf::mem_type_e::cuda;
 #endif
 
+      // Neither a GL readback nor a wl_shm pool (both int-sized) can hold a larger frame.
+      if (!fits_gl_readback(width, height)) {
+        BOOST_LOG(error) << "Output "sv << width << 'x' << height << " is too large to capture into system memory"sv;
+        return -1;
+      }
+
       if (!pool.spec.shm) {
-        if (!fits_gl_readback(width, height)) {
-          BOOST_LOG(error) << "Output "sv << width << 'x' << height << " is too large to read back from GL"sv;
-          return -1;
-        }
         egl_display = egl::make_display(display.get());
         if (!egl_display) {
           return -1;
