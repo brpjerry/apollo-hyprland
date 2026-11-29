@@ -622,9 +622,9 @@ and 48010 and UDP 47998-48000; discovery uses mDNS on UDP 5353.
 
 Open them only on the network you stream over. Replace `home` with that network's zone from
 `firewall-cmd --get-active-zones`, or `enp3s0` with its network interface. A firewalld service applies to everything
-the zone admits: its interfaces and any source addresses bound to it (`firewall-cmd --zone=home --list-all` shows
-both). If the zone also takes an untrusted interface or a VPN subnet, put the streaming interface in a zone of its own
-first.
+the zone admits: its interfaces, any source addresses bound to it, and for the default zone every interface not
+assigned elsewhere. The safest setup is a dedicated, non-default zone that holds only the streaming interface; check
+what it will admit after the reload with `firewall-cmd --permanent --zone=home --list-all`.
 
 ```bash
 # firewalld (the service includes mDNS)
@@ -645,7 +645,8 @@ UDP 5353:
   `[Apollo Local]`, edit the ports, and enable `'Apollo Local'` as above. If you enabled `Apollo` before, remove its
   rules with `sudo ufw status numbered` and `sudo ufw delete NUMBER`, checking the numbers again after each deletion.
   After later port edits, run `sudo ufw app update 'Apollo Local'`. If it reports `Skipped reloading firewall` (it
-  does over SSH, for example), the old ports stay open until you run `sudo ufw reload`.
+  does over SSH, for example), the old ports stay open until you run `sudo ufw reload`. Over SSH, first check that the
+  saved rules still allow SSH, or reload from a local console, since the reload can drop the connection.
 
 AppImage, Flatpak, Homebrew and `/usr/local` builds don't install the definitions where firewalld and ufw look. Copy
 them from `src_assets/linux/misc/firewall/` in the matching source tree: `apollo.xml` to
