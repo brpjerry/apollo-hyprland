@@ -96,6 +96,9 @@ scripts/hyprland/test.sh         # runs unit tests, skipping known baseline fail
 ```
 `test.sh` uses `bwrap` (bubblewrap) to hide `/dev/uinput` and `/dev/uhid` from the tests when you can write them, so
 they never add input devices to your session.
+If a PipeWire display teardown hangs, its test fails with the stack of every thread, collected with `eu-stack` from
+`elfutils` (`pacman -S elfutils`). The test grants the collector ptrace access to itself only, so this works under
+Yama's default `ptrace_scope` of 1.
 `packaging/linux/Arch/PKGBUILD` has the full dependency list. Most other dependencies (moonlight-common-c,
 Simple-Web-Server, libdisplaydevice, libvirtualhid, the tray and the Wayland protocol files that Arch does not package)
 are fetched by [CPM](https://github.com/cpm-cmake/CPM.cmake) at configure time, at the versions pinned in
