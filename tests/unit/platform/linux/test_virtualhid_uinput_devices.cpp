@@ -458,7 +458,7 @@ TEST(VirtualHidUinputDevicesTest, FailedProximityOutIsSentAgain) {
   EXPECT_FALSE(result.statuses[1].ok());
   EXPECT_TRUE(result.statuses[2].ok()) << result.statuses[2].message();
   ASSERT_GE(result.events.size(), clean.events.size());
-  auto f = frames({result.events.begin() + failing_sync - 2, result.events.end()});
+  auto f = frames({result.events.begin() + (failing_sync - 2), result.events.end()});
   ASSERT_EQ(f.size(), 1u);
   EXPECT_GE(find(f[0], EV_KEY, BTN_TOOL_PEN, 0), 0);
 
@@ -468,7 +468,7 @@ TEST(VirtualHidUinputDevicesTest, FailedProximityOutIsSentAgain) {
   EXPECT_FALSE(result.statuses[1].ok());
   EXPECT_TRUE(result.statuses[2].ok()) << result.statuses[2].message();
   ASSERT_GE(result.events.size(), clean.events.size());
-  f = frames({result.events.begin() + failing_sync - 1, result.events.end()});
+  f = frames({result.events.begin() + (failing_sync - 1), result.events.end()});
   ASSERT_EQ(f.size(), 1u);
   EXPECT_TRUE(f[0].empty());
 }
@@ -496,7 +496,7 @@ TEST(VirtualHidUinputDevicesTest, PenComingBackAfterAnUnsyncedLeaveEntersAgain) 
   EXPECT_TRUE(result.statuses[2].ok());
   EXPECT_TRUE(result.statuses[3].ok()) << result.statuses[3].message();
   ASSERT_GE(result.events.size(), clean.events.size());
-  const std::vector after_failure(result.events.begin() + failing_sync - 1, result.events.end());
+  const std::vector after_failure(result.events.begin() + (failing_sync - 1), result.events.end());
   const auto f = frames(after_failure);
   // The leave's frame is ended on its own, then the same pen comes back in, with the button pressed while it was
   // leaving.
@@ -549,7 +549,7 @@ TEST(VirtualHidUinputDevicesTest, ButtonWaitsForAnUnsyncedEntry) {
   EXPECT_TRUE(result.statuses[2].ok()) << result.statuses[2].message();
   EXPECT_TRUE(result.statuses[3].ok()) << result.statuses[3].message();
   ASSERT_GE(result.events.size(), clean.events.size());
-  const auto f = frames({result.events.begin() + failing_sync - 1, result.events.end()});
+  const auto f = frames({result.events.begin() + (failing_sync - 1), result.events.end()});
   ASSERT_EQ(f.size(), 2u);
   EXPECT_GE(find(f[0], EV_KEY, BTN_STYLUS, 1), 0);
   EXPECT_GE(find(f[1], EV_KEY, BTN_STYLUS, 0), 0);
@@ -574,7 +574,7 @@ TEST(VirtualHidUinputDevicesTest, CancelThatFailsKeepsTheContact) {
   EXPECT_TRUE(result.statuses[2].ok()) << result.statuses[2].message();
   // The retried cancel still finds the contact, and lifts it as a palm.
   ASSERT_GE(result.events.size(), static_cast<std::size_t>(failing_write - 1));
-  const auto f = frames({result.events.begin() + failing_write - 1, result.events.end()});
+  const auto f = frames({result.events.begin() + (failing_write - 1), result.events.end()});
   ASSERT_EQ(f.size(), 1u);
   EXPECT_GE(find(f[0], EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_PALM), 0);
   EXPECT_GE(find(f[0], EV_ABS, ABS_MT_TRACKING_ID, -1), 0);
@@ -601,7 +601,7 @@ TEST(VirtualHidUinputDevicesTest, PenReturningAfterAPartialExitKeepsItsButton) {
   EXPECT_FALSE(result.statuses[2].ok());
   EXPECT_TRUE(result.statuses[3].ok()) << result.statuses[3].message();
   ASSERT_GE(result.events.size(), static_cast<std::size_t>(failing_write - 1));
-  const auto f = frames({result.events.begin() + failing_write - 1, result.events.end()});
+  const auto f = frames({result.events.begin() + (failing_write - 1), result.events.end()});
   // The exit is finished in its own frame, then the pen comes in with the button pressed again.
   ASSERT_EQ(f.size(), 2u);
   EXPECT_GE(find(f[0], EV_KEY, BTN_TOOL_PEN, 0), 0);

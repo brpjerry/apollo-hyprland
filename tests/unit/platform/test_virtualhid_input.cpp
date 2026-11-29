@@ -1065,6 +1065,44 @@ TEST_F(VirtualHidDeviceTest, ContactTheDeviceCouldNotCancelStaysActive) {
   EXPECT_TRUE(client()->active_touches.contains(7));
 }
 
+// Bugs caught: 0, False positives: 0
+TEST_F(VirtualHidDeviceTest, ContactTheDeviceCouldNotEndIsEndedBeforeItsIdIsReused) {
+  const platf::touch_port_t viewport {0, 0, 800, 600, 800, 600};
+  platf::touch_input_t touch {LI_TOUCH_EVENT_DOWN, LI_ROT_UNKNOWN, 7, 0.5F, 0.5F, 0.5F, 0.0F, 0.0F};
+  platf::virtualhid::touch_update(*client(), viewport, touch);
+  touch.pointerId = 8;
+  platf::virtualhid::touch_update(*client(), viewport, touch);
+
+  // The device fails to cancel 7 and to lift 8: both stay owed their end (here: a new device takes over).
+  ASSERT_TRUE(client()->touch->close().ok());
+  touch.eventType = LI_TOUCH_EVENT_CANCEL;
+  touch.pointerId = 7;
+  platf::virtualhid::touch_update(*client(), viewport, touch);
+  touch.eventType = LI_TOUCH_EVENT_UP;
+  touch.pointerId = 8;
+  platf::virtualhid::touch_update(*client(), viewport, touch);
+  EXPECT_TRUE(client()->active_touches.contains(7));
+  EXPECT_TRUE(client()->active_touches.contains(8));
+  auto replaced = context()->runtime->create_touchscreen();
+  ASSERT_TRUE(replaced);
+  client()->touch = std::move(replaced.touchscreen);
+
+  // A new touch with id 7 first ends the old one, then starts fresh.
+  auto before = client()->touch->submit_count();
+  touch.eventType = LI_TOUCH_EVENT_DOWN;
+  touch.pointerId = 7;
+  platf::virtualhid::touch_update(*client(), viewport, touch);
+  EXPECT_EQ(client()->touch->submit_count(), before + 2);
+  EXPECT_TRUE(client()->active_touches.contains(7));
+
+  // A cancel-all still finds 8, whose lift failed.
+  before = client()->touch->submit_count();
+  touch.eventType = LI_TOUCH_EVENT_CANCEL_ALL;
+  platf::virtualhid::touch_update(*client(), viewport, touch);
+  EXPECT_EQ(client()->touch->submit_count(), before + 2);
+  EXPECT_TRUE(client()->active_touches.empty());
+}
+
 TEST_F(VirtualHidDeviceTest, TranslatesPenButtonsToolsAndTransitions) {
   const platf::touch_port_t viewport {1, 2, 1000, 500, 1000, 500, 0, 0, "HDMI-A-1"};
   platf::pen_input_t pen {
