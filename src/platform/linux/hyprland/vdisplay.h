@@ -310,7 +310,8 @@ namespace hyprland {
     /// Remove the owner file of `name` if it names this process.
     void release_owner_file(const std::string &name);
     bool write_owner_file(const std::string &name);
-    void remove_owner_file(const std::string &name);
+    /// Delete the owner file of `name` (absent counts as deleted). False if it could not be deleted.
+    bool remove_owner_file(const std::string &name);
     std::optional<owner_t> read_owner(const std::string &name) const;
     /// Whether the owner is another running Apollo: alive, not this process, and started when recorded.
     static bool other_owner_alive(const owner_t &owner);
@@ -321,7 +322,7 @@ namespace hyprland {
     std::unique_ptr<ipc_t> ipc_;
     std::unique_ptr<event_listener_t> listener_;
     std::map<std::string, owned_t> owned_;
-    std::set<std::string> pending_owner_releases_;  ///< Owner files release_owner_file() could not lock to remove.
+    std::set<std::string> pending_owner_releases_;  ///< Owner files release_owner_file() could not lock or delete.
     std::map<std::string, emitted_fields_t> emitted_;  ///< Kept after removal; see emitted_fields_t.
     display_settings_store_t store_;
     std::atomic<platf::vdisplay::status_e> status_ {platf::vdisplay::status_e::unknown};  ///< Written under mutex_, read without.

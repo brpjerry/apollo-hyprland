@@ -352,13 +352,16 @@ namespace hyprland {
       BOOST_LOG(error) << "Hyprland virtual display: cannot list monitors"sv;
       return {};
     }
-    const bool exists = std::ranges::any_of(*monitors, [&](const auto &m) {
-      return m.name == name;
-    });
+    const auto monitor = std::ranges::find(*monitors, name, &monitor_info_t::name);
+    const bool exists = monitor != monitors->end();
 
     if (auto it = owned_.find(name); exists && it != owned_.end()) {
       // Created by this process and still there (e.g. a second launch for the same identity): reuse it.
       BOOST_LOG(info) << "Hyprland virtual display: reusing "sv << name << " for "sv << client_name;
+      if (it->second.ended) {
+        // The ended session's removal did not get as far as saving what the user changed: do it now.
+        learn_locked(name, it->second, *monitor);
+      }
       start_session(it->second);
       const auto rule = rule_for_locked(name, it->second, mode, std::nullopt);
       if (!apply_rule_locked(it->second, rule, mode)) {
@@ -378,7 +381,8 @@ namespace hyprland {
     if (exists) {
       // Left over from a crash, or created under our naming scheme without an owner: start from a fresh output.
       BOOST_LOG(info) << "Hyprland virtual display: removing leftover output "sv << name << " before re-creating it"sv;
-      if (!remove_output_locked(name)) {
+      // The list is from before the claim: another instance's stale cleanup may have removed the leftover since.
+      if (!remove_output_locked(name) && monitor_listed_locked(name) != false) {
         BOOST_LOG(error) << "Hyprland virtual display: cannot remove leftover output "sv << name;
         release_owner_file(name);
         return {};
@@ -1145,17 +1149,22 @@ namespace hyprland {
       pending_owner_releases_.insert(name);
       return;
     }
-    if (auto owner = read_owner(name); owner && owner->pid == ::getpid()) {
-      remove_owner_file(name);
+    if (auto owner = read_owner(name); owner && owner->pid == ::getpid() && !remove_owner_file(name)) {
+      // Retried by the next cleanup_stale(), like a release that could not lock.
+      pending_owner_releases_.insert(name);
     }
   }
 
-  void vdisplay_t::remove_owner_file(const std::string &name) {
+  bool vdisplay_t::remove_owner_file(const std::string &name) {
     if (options_.state_dir.empty()) {
-      return;
+      return true;
     }
     std::error_code ec;
     std::filesystem::remove(options_.state_dir / name, ec);
+    if (ec) {
+      BOOST_LOG(warning) << "Hyprland virtual display: cannot remove the owner file of "sv << name << ": "sv << ec.message();
+    }
+    return !ec;
   }
 
   std::optional<vdisplay_t::owner_t> vdisplay_t::read_owner(const std::string &name) const {

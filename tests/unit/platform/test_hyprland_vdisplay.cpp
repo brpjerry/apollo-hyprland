@@ -17,7 +17,6 @@
 
   // platform includes
   #include <signal.h>
-  #include <sys/prctl.h>
   #include <sys/wait.h>
   #include <unistd.h>
 
@@ -143,6 +142,14 @@ namespace {
 
     void wait_for_listener() {
       ASSERT_TRUE(events_.wait_for_connections(1));
+    }
+
+    /// Take a monitor away without an event, as another instance's `output remove` would before this one hears of it.
+    void drop_monitor(const std::string &name) {
+      std::lock_guard lock {mutex_};
+      std::erase_if(monitors_, [&](const fake_monitor_t &m) {
+        return m.name == name;
+      });
     }
 
     /// Send raw event lines (`NAME>>DATA\n`) to the event socket's listeners.
@@ -324,12 +331,11 @@ namespace {
   }
 
   /**
-   * @brief A child process that waits until destroyed. It runs as this program (another Apollo, as far as owner
-   * files go) unless given another name for /proc/PID/comm.
+   * @brief A child process that waits until destroyed: a live PID other than this one, for owner files.
    */
   class child_process_t {
   public:
-    explicit child_process_t(const char *name = nullptr) {
+    child_process_t() {
       int fds[2];
       if (::pipe(fds) != 0) {
         return;
@@ -337,9 +343,6 @@ namespace {
       pid_ = ::fork();
       if (pid_ == 0) {
         ::close(fds[0]);
-        if (name) {
-          ::prctl(PR_SET_NAME, name, 0, 0, 0);
-        }
         char ready = 1;
         (void) !::write(fds[1], &ready, 1);
         while (true) {
@@ -589,9 +592,7 @@ namespace {
 TEST(HyprlandVdisplayTest, SilentSocketOfANamedInstanceIsAFailureNotAbsence) {
   // The empty runtime dir also hides the desktop's own Hyprland from discovery.
   hyprland_fakes::temp_dir_t runtime;
-  child_process_t hyprland {"Hyprland"};
-  ASSERT_GT(hyprland.pid(), 0);
-  const int fd = make_silent_instance(runtime.path(), hyprland.pid());
+  const int fd = make_silent_instance(runtime.path(), ::getpid());
   const auto status = init_with_silent_connect(runtime.path(), silent_signature);
   ::close(fd);
   // unavailable would let a launch fall back to capturing the physical desktop.
@@ -1016,6 +1017,67 @@ TEST(HyprlandVdisplayTest, ReplacingALeftoverClaimsItFirst) {
   ASSERT_EQ(vd.create(client_identity(), "Living Room", {1280, 720, 60000}), client_output);
   EXPECT_EQ(owner_at_remove.load(), ::getpid());
   EXPECT_TRUE(vd.remove(client_identity()));
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(HyprlandVdisplayTest, LeftoverGoneBeforeTheClaimIsNoFailure) {
+  // The monitor list shows the leftover; by the time the claim is made, another instance's cleanup removed it.
+  fake_hyprland_t hypr {{{"DP-1", 2560, 1440, 60.0}, {client_output, 1920, 1080, 60.0, 2560, 0}}};
+  hyprland::vdisplay_t vd {hypr.options()};
+  hypr.monitors_fail = true;  // init() leaves the leftover for create()
+  ASSERT_EQ(vd.init(), status_e::ok);
+  hypr.monitors_fail = false;
+  hypr.wait_for_listener();
+  std::atomic<bool> other_instance_removes {true};
+  hypr.on_request = [&](const std::string &req) {
+    if (req.starts_with("/output remove") && other_instance_removes.exchange(false)) {
+      hypr.drop_monitor(client_output);  // Hyprland answers `output not found`
+    }
+  };
+  EXPECT_EQ(vd.create(client_identity(), "Living Room", {1280, 720, 60000}), client_output);
+  EXPECT_TRUE(vd.remove(client_identity()));
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(HyprlandVdisplayTest, ReusingAnEndedOutputKeepsWhatTheUserChanged) {
+  // The session ended without the monitor list, so the scale the user set was not saved; the client is back first.
+  fake_hyprland_t hypr;
+  hyprland::vdisplay_t vd {hypr.options()};
+  ASSERT_EQ(vd.init(), status_e::ok);
+  hypr.wait_for_listener();
+  ASSERT_EQ(vd.create(client_identity(), "Living Room", {2560, 1600, 120000}), client_output);
+  hypr.update_monitor(client_output, [](fake_monitor_t &m) {
+    m.scale = 2.0;
+  });
+  hypr.monitors_fail = true;
+  EXPECT_FALSE(vd.remove(client_identity()));
+  hypr.monitors_fail = false;
+
+  ASSERT_EQ(vd.create(client_identity(), "Living Room", {2560, 1600, 120000}), client_output);
+  auto m = hypr.monitor(client_output);
+  ASSERT_TRUE(m);
+  EXPECT_DOUBLE_EQ(m->scale, 2.0);
+  EXPECT_TRUE(vd.remove(client_identity()));
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(HyprlandVdisplayTest, OwnerFileThatCouldNotBeDeletedIsReleasedLater) {
+  if (::geteuid() == 0) {
+    GTEST_SKIP() << "root deletes from a read-only directory";
+  }
+  fake_hyprland_t hypr;
+  hyprland::vdisplay_t vd {hypr.options()};
+  ASSERT_EQ(vd.init(), status_e::ok);
+  hypr.wait_for_listener();
+  ASSERT_EQ(vd.create(client_identity(), "Living Room", {1280, 720, 60000}), client_output);
+
+  // The state directory does not allow deleting while the display goes: its claim would keep the name taken.
+  fs::permissions(hypr.state_dir(), fs::perms::owner_read | fs::perms::owner_exec);
+  EXPECT_TRUE(vd.remove(client_identity()));
+  fs::permissions(hypr.state_dir(), fs::perms::owner_all);
+  EXPECT_EQ(owner_pid(hypr.state_dir() / client_output), ::getpid());
+  vd.cleanup_stale(true);
+  EXPECT_FALSE(fs::exists(hypr.state_dir() / client_output));
 }
 
 // Bugs caught: 0, False positives: 0
