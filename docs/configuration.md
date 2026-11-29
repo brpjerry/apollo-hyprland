@@ -2766,7 +2766,8 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
             Significantly reduces encoding latency with a marginal compression efficiency penalty.
             This option is ignored if your GPU has a singular NVENC unit.
             @note{This option only applies when using NVENC [encoder](#encoder) with HEVC or AV1.}
-            @note{Applies to Windows and Linux.}
+            @note{Applies to Windows, and to Linux with the native NVENC encoder. FFmpeg's NVENC encoders, which
+            Linux falls back to (e.g. with forced video header replacement), don't use it.}
         </td>
     </tr>
     <tr>
