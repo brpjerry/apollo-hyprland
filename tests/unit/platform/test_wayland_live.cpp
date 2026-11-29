@@ -347,18 +347,17 @@ TEST_P(ExtCaptureLiveTest, CapturesHeadlessOutputIntoReusedBuffers) {
 }
 
 // Bugs caught: 0, False positives: 0
-TEST_P(ExtCaptureLiveTest, CapturesDP3) {
-  auto names = platf::ext_display_names();
-  if (std::find(names.begin(), names.end(), "DP-3") == names.end()) {
-    GTEST_SKIP() << "No DP-3 output";
-  }
-
-  auto disp = make("DP-3");
+TEST_P(ExtCaptureLiveTest, CapturesAnExistingOutput) {
+  // One of the outputs the harness starts with, which nothing redraws (DP-3 used to be checked here, on the desktop).
+  const auto names = platf::ext_display_names();
+  ASSERT_FALSE(names.empty());
+  const auto &name = names.front();
+  auto disp = make(name);
   ASSERT_TRUE(disp);
 
-  // DP-3 may be static: frames are then repeats of the last capture (every 100 ms).
+  // A static output: after the first capture, frames are repeats of it (every 100 ms).
   auto run = run_capture(*disp, GetParam().mem_type, 10, 5s);
-  std::cout << "DP-3 " << GetParam().name << ": " << disp->width << 'x' << disp->height << ", " << run.frames << " frames, captured "
+  std::cout << name << ' ' << GetParam().name << ": " << disp->width << 'x' << disp->height << ", " << run.frames << " frames, captured "
             << run.stats.frames_captured << ", buffers allocated " << run.stats.buffers_allocated << std::endl;
 
   EXPECT_EQ(run.status, platf::capture_e::ok);

@@ -68,6 +68,10 @@ namespace {
       const AVCodec *codec = video_format == 0 ? avcodec_find_decoder(AV_CODEC_ID_H264) :
                              video_format == 1 ? avcodec_find_decoder(AV_CODEC_ID_HEVC) :
                                                  avcodec_find_decoder_by_name("libdav1d");
+      if (!codec && video_format == 2) {
+        // FFmpeg builds without dav1d may have libaom's software decoder (its native AV1 decoder needs hwaccel).
+        codec = avcodec_find_decoder_by_name("libaom-av1");
+      }
       if (!codec) {
         return;
       }
@@ -95,8 +99,15 @@ namespace {
      * @return True when the decoder returned an intact picture for it.
      */
     bool decode(const std::vector<std::uint8_t> &data) {
-      packet->data = const_cast<std::uint8_t *>(data.data());
-      packet->size = static_cast<int>(data.size());
+      if (!packet || !frame) {
+        return false;
+      }
+      // FFmpeg may read AV_INPUT_BUFFER_PADDING_SIZE bytes past the payload, which the encoder's vector doesn't have.
+      av_packet_unref(packet);
+      if (av_new_packet(packet, static_cast<int>(data.size())) < 0) {
+        return false;
+      }
+      std::copy(data.begin(), data.end(), packet->data);
       if (avcodec_send_packet(ctx, packet) < 0) {
         return false;
       }
@@ -505,8 +516,11 @@ TEST_F(NvencProbeLiveTest, AdvertisesWhatTheGpuSupports) {
   hdr_config.videoFormat = 1;
   hdr_config.dynamicRange = 1;
   const auto display = platf::display(platf::mem_type_e::cuda, display_device::map_output_name(config::video.output_name), hdr_config);
-  ASSERT_TRUE(display);
-  EXPECT_EQ(video::last_encoder_probe_supported_dynamic_range_for_codec[1], caps.ten_bit[1] && display->hdr_supported());
+  // Not fatal: the probe results must still be reset below.
+  EXPECT_TRUE(display);
+  if (display) {
+    EXPECT_EQ(video::last_encoder_probe_supported_dynamic_range_for_codec[1], caps.ten_bit[1] && display->hdr_supported());
+  }
   // Advertised only when every offered codec can do it; otherwise each request would cost an IDR frame.
   EXPECT_EQ(video::last_encoder_probe_supported_ref_frames_invalidation, every_codec_invalidates);
   video::reset_encoder_probe_results();
