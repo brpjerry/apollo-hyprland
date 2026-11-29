@@ -19,10 +19,18 @@ string(REPLACE "|" ";" _patches "${PATCH_FILES}")
 list(LENGTH _patches _count)
 set(_refetch "Delete the source and populate directories under _deps (or the CPM cache entry) so it is fetched again.")
 
-# Files the patches touch. git reads the patch the way patch does, hunk by hunk, so text inside a hunk is never taken
+# This only applies Apollo's own patches in patches/, so it accepts what `git format-patch` and `git diff` write for
+# ordinary edits, additions and deletions, and refuses the rest with a message instead of guessing: plain unified
+# diffs, renames, copies, mode changes, and file names it cannot name unambiguously (quoted by git, or with a
+# semicolon, a square bracket or " => " in them, which CMake lists or git's numstat would garble).
+set(_regenerate "Regenerate it with git format-patch or git diff, without renames or mode changes.")
+
+# Files the patches touch, read by git apply: it parses the patch hunk by hunk, so text inside a hunk is never taken
 # for a file header; it names a file a patch deletes by its old path, and with core.quotePath=false it gives UTF-8 names
-# as they are. A name it still quotes (a quote, backslash or control character in it), a rename or copy, or a semicolon
-# (a CMake list separator) stops the configure: such a file could be patched in the scratch tree but never copied back.
+# as they are. The builder's git configuration (whitespace rules, quoting) must not change the answer, so only the
+# repository's own configuration is read, and whitespace is never checked.
+set(ENV{GIT_CONFIG_NOSYSTEM} 1)
+set(ENV{GIT_CONFIG_GLOBAL} /dev/null)
 find_program(GIT_EXECUTABLE git)
 set(_files "")
 # git apply in a subdirectory of a repository leaves out files outside that subdirectory, so it must not look above
@@ -30,26 +38,33 @@ set(_files "")
 file(REAL_PATH "${CMAKE_CURRENT_SOURCE_DIR}" _source_dir)
 get_filename_component(_source_parent "${_source_dir}" DIRECTORY)
 foreach(_patch IN LISTS _patches)
+    # A line that starts with "diff --git " can only be a header (hunk lines start with a space, + or -).
+    file(STRINGS "${_patch}" _git_headers ENCODING UTF-8 REGEX "^diff --git ")
+    list(LENGTH _git_headers _git_header_count)
+    if(_git_header_count EQUAL 0)
+        message(FATAL_ERROR "${_patch} is not in git's diff format. ${_regenerate}")
+    endif()
     if(GIT_EXECUTABLE)
         execute_process(COMMAND "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${_source_parent}"
-                    "${GIT_EXECUTABLE}" -c core.quotePath=false apply --numstat --summary "${_patch}"
+                    "${GIT_EXECUTABLE}" -c core.quotePath=false apply --whitespace=nowarn --numstat --summary "${_patch}"
                 WORKING_DIRECTORY "${_source_dir}"
                 OUTPUT_VARIABLE _numstat ERROR_VARIABLE _error RESULT_VARIABLE _result)
         if(NOT _result EQUAL 0)
             message(FATAL_ERROR "git cannot read ${_patch}: ${_error}")
         endif()
-        if(_numstat MATCHES ";")
-            message(FATAL_ERROR "Unsupported file name (a semicolon) in ${_patch}")
+        if(_numstat MATCHES "[];[]")
+            message(FATAL_ERROR "Unsupported file name (a semicolon or square bracket) in ${_patch}")
         endif()
         string(REPLACE "\n" ";" _lines "${_numstat}")
+        set(_records 0)
         foreach(_line IN LISTS _lines)
             if(_line STREQUAL "")
                 continue()
             endif()
-            # --summary lines: creations and deletions are in the numstat lines already; renames and copies name only
-            # their new path there.
-            if(_line MATCHES "^ (rename|copy) ")
-                message(FATAL_ERROR "Unsupported rename or copy in ${_patch}:${_line}")
+            # --summary lines: creations and deletions are in the numstat lines already. Renames and copies name only
+            # their new path there, and patch would not apply a mode change to the scratch tree's copy.
+            if(_line MATCHES "^ (rename|copy|mode change) ")
+                message(FATAL_ERROR "Unsupported rename, copy or mode change in ${_patch}:${_line}. ${_regenerate}")
             endif()
             if(_line MATCHES "^ ")
                 continue()
@@ -59,15 +74,29 @@ foreach(_patch IN LISTS _patches)
             endif()
             set(_target "${CMAKE_MATCH_1}")
             if(_target MATCHES "^\"" OR _target MATCHES " => ")
-                message(FATAL_ERROR "Unsupported file name (quoted by git) or rename in ${_patch}: ${_target}")
+                message(FATAL_ERROR "Unsupported file name (quoted by git, or with \" => \") in ${_patch}: ${_target}")
             endif()
             list(APPEND _files "${_target}")
+            math(EXPR _records "${_records} + 1")
         endforeach()
+        # A file git read without a "diff --git" header came from a plain unified diff.
+        if(NOT _records EQUAL _git_header_count)
+            message(FATAL_ERROR "${_patch} mixes plain unified diffs with git's format. ${_regenerate}")
+        endif()
     else()
-        # Without git (only a tree that is not a git checkout gets here): both sides of the file headers. A wrong list
-        # only makes the reverse check below fail, and the patches are then applied to the tree itself.
+        # Without git (only a tree that is not a git checkout gets here): both sides of the file headers, for the
+        # reverse check below. Only edits and additions: a deletion the scratch tree missed would look applied.
+        file(STRINGS "${_patch}" _unsupported ENCODING UTF-8
+                REGEX "^(deleted file mode|rename (from|to) |copy (from|to) |old mode |new mode |--- \"|\\+\\+\\+ \")")
+        if(_unsupported)
+            message(FATAL_ERROR "${_patch} deletes, renames or copies a file, changes a mode, or has a quoted file "
+                    "name; that needs git, which was not found.")
+        endif()
         file(STRINGS "${_patch}" _targets ENCODING UTF-8 REGEX "^(--- a/|\\+\\+\\+ b/)")
         foreach(_target IN LISTS _targets)
+            if(_target MATCHES "[];[]")
+                message(FATAL_ERROR "Unsupported file name (a semicolon or square bracket) in ${_patch}: ${_target}")
+            endif()
             string(REGEX REPLACE "^(--- a/|\\+\\+\\+ b/)([^\t]*).*$" "\\2" _target "${_target}")
             list(APPEND _files "${_target}")
         endforeach()
