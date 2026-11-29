@@ -14,9 +14,6 @@
 #include <optional>
 #include <string>
 
-// platform includes
-#include <unistd.h>
-
 namespace {
   /**
    * @brief Sets environment variables for one test and restores them afterwards.
@@ -66,9 +63,10 @@ namespace {
 // Bugs caught: 0, False positives: 0
 TEST(PrivateHyprlandTest, AdmitsOnlyTheHarnessInstance) {
   environment_t environment;
-  const auto dir = std::filesystem::temp_directory_path() / ("apollo-private-hyprland-test-" + std::to_string(::getpid()));
-  std::filesystem::create_directories(dir);
-  const std::string path = dir.string();
+  // A fresh directory of our own: a reused path could hold a stale marker, and remove_all() must not hit anything else.
+  auto path = (std::filesystem::temp_directory_path() / "apollo-private-hyprland-XXXXXX").string();
+  ASSERT_NE(::mkdtemp(path.data()), nullptr);
+  const std::filesystem::path dir {path};
 
   // Empty variables compare equal, and the Hyprland IPC would then use the desktop's runtime directory.
   environment_t::set("", "", "desktop");

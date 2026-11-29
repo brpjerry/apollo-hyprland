@@ -10,6 +10,9 @@
 
 #ifdef SUNSHINE_BUILD_WAYLAND
 
+  // test includes
+  #include "private_hyprland.h"
+
   // standard includes
   #include <chrono>
   #include <cstdlib>
@@ -38,9 +41,7 @@ namespace {
   protected:
     void SetUp() override {
       // Only the private instance: run-headless-hyprland.sh gives it its own XDG_RUNTIME_DIR.
-      const char *private_dir = std::getenv("APOLLO_HEADLESS_HYPRLAND_DIR");
-      const char *runtime_dir = std::getenv("XDG_RUNTIME_DIR");
-      if (!private_dir || !runtime_dir || std::string {private_dir} != runtime_dir || !std::getenv("HYPRLAND_INSTANCE_SIGNATURE")) {
+      if (!test_wl::in_private_hyprland()) {
         GTEST_SKIP() << "needs the private headless Hyprland (scripts/hyprland/test-live.sh)";
       }
       if (std::system("command -v wev >/dev/null 2>&1") != 0) {
