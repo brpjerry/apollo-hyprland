@@ -2440,6 +2440,12 @@ namespace nvhttp {
     return one_time_pin;
   }
 
+  client_change_t retry_pending_unpairs() {
+    std::lock_guard lock {client_auth_mutex()};
+    // Only a save: another save (a new pairing, say) may already have written the removals.
+    return {.applied = true, .saved = pending_unpairs.empty() || save_state()};
+  }
+
   client_change_t erase_all_clients() {
     std::lock_guard lock {client_auth_mutex()};
     for (const auto &client : client_root.named_devices) {
@@ -2557,11 +2563,12 @@ namespace nvhttp {
 
   client_change_t combine_client_changes(const client_change_t &settings, const bool enabled, const client_change_t &enable) {
     const bool settings_saved = settings.saved || (settings.applied && enable.applied && enable.saved);
-    if (settings.applied == enable.applied) {
+    if (settings.applied == enable.applied && (!settings.applied || settings_saved == enable.saved)) {
       return {.applied = settings.applied, .saved = settings_saved && enable.saved};
     }
-    // One step took effect and the other didn't (a grant undone beside a disable, or an enable undone beside a
-    // removal): neither "made" nor "not made" describes the request, so say what happened to each.
+    // The steps had different outcomes: one took effect and the other didn't (a grant undone beside a disable), or
+    // both did and only one will survive a restart (saved settings, then a disable whose save failed). Say what
+    // happened to each.
     const auto outcome = [](const bool applied, const bool saved) {
       if (!applied) {
         return saved ? "was not made" : "could not be saved, so it was not made";
@@ -2570,7 +2577,7 @@ namespace nvhttp {
     };
     return {
       .applied = true,
-      .saved = settings.applied ? settings_saved : enable.saved,
+      .saved = (!settings.applied || settings_saved) && (!enable.applied || enable.saved),
       .partly = std::format("The settings change {}. {} the client {}.", outcome(settings.applied, settings_saved), enabled ? "Enabling" : "Disabling", outcome(enable.applied, enable.saved)),
     };
   }

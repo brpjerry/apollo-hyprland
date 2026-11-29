@@ -14,6 +14,7 @@ import Pin from '../../src_assets/common/assets/web/Pin.vue'
 import ClientManager from '../../src_assets/common/assets/web/pairing/ClientManager.vue'
 import OtpPairing from '../../src_assets/common/assets/web/pairing/OtpPairing.vue'
 import { buildClientUpdate, createClientDraft, isValidDisplayMode, normalizeClient, sortClients } from '../../src_assets/common/assets/web/pairing/clients'
+import { loadAutoTheme } from '../../src_assets/common/assets/web/theme'
 import { OTP_LIFETIME_MS, buildDeepLink, guessHost, readSavedHost, saveHost } from '../../src_assets/common/assets/web/pairing/otp'
 import { PERM, hasPermission, isSuppressed, permToStr, sanitizePermissions, togglePermission } from '../../src_assets/common/assets/web/pairing/permissions'
 
@@ -232,21 +233,30 @@ describe('client manager', () => {
   // After an unpair that couldn't be saved the list is empty, but the state file still holds the client: Unpair All
   // is the way to retry the save.
   // Bugs caught: 0, False positives: 0
-  it('keeps Unpair All available for an empty list while a revocation is unsaved', async () => {
+  it('offers a retry that only saves an unsaved unpair, never Unpair All', async () => {
     const wrapper = await mountManager()
-    const empty = jsonResponse({ status: true, platform: 'linux', named_certs: [] })
+    const remaining = jsonResponse({
+      status: true,
+      platform: 'linux',
+      named_certs: [{ uuid: 'c1', name: 'Phone', perm: PERM._all, enabled: true, connected: false }],
+    })
     apiFetch.mockResolvedValueOnce(jsonResponse({ status: false, applied: true, error: 'not saved' }))
-    apiFetch.mockResolvedValue(empty)
+    apiFetch.mockResolvedValue(remaining)
 
-    await wrapper.findAll('.btn-danger')[0].trigger('click')
+    await wrapper.findAll('.client-row')[1].get('.btn-danger').trigger('click')
     await flushPromises()
-    const unpairAll = wrapper.findAll('.btn-danger')[0]
-    expect(unpairAll.element.disabled).toBe(false)
+    expect(apiFetch.mock.calls[0][0]).toBe('./api/clients/unpair')
+    expect(wrapper.find('#retry-unpairs').exists()).toBe(true)
 
+    apiFetch.mockClear()
     apiFetch.mockResolvedValueOnce(jsonResponse({ status: true }))
-    await unpairAll.trigger('click')
+    apiFetch.mockResolvedValue(remaining)
+    await wrapper.get('#retry-unpairs').trigger('click')
     await flushPromises()
-    expect(wrapper.findAll('.btn-danger')[0].element.disabled).toBe(true)
+    const posts = apiFetch.mock.calls.filter(([, options]) => options?.method === 'POST').map(([url]) => url)
+    expect(posts).toEqual(['./api/clients/retry-unpairs'])
+    expect(wrapper.find('#retry-unpairs').exists()).toBe(false)
+    expect(wrapper.findAll('.client-row')).toHaveLength(1)
     wrapper.unmount()
   })
 
@@ -300,16 +310,36 @@ describe('client manager', () => {
 
   // A page opened (or reloaded) after an unpair whose save failed learns of it from the client list.
   // Bugs caught: 0, False positives: 0
-  it('offers Unpair All for an empty list when the server says an unpair is unsaved', async () => {
+  it('offers the save retry when the server says an unpair is unsaved', async () => {
     apiFetch.mockResolvedValue(jsonResponse({ status: true, platform: 'linux', named_certs: [], unpair_pending: true }))
     const wrapper = mount(ClientManager, { global: globalOptions })
     await flushPromises()
-    expect(wrapper.findAll('.btn-danger')[0].element.disabled).toBe(false)
+    expect(wrapper.find('#retry-unpairs').exists()).toBe(true)
+    // Unpair All revokes everyone; with nobody listed it has nothing to do.
+    expect(wrapper.get('.btn-danger').element.disabled).toBe(true)
 
     apiFetch.mockResolvedValue(jsonResponse({ status: true, platform: 'linux', named_certs: [], unpair_pending: false }))
     await wrapper.vm.refreshClients()
     await flushPromises()
-    expect(wrapper.findAll('.btn-danger')[0].element.disabled).toBe(true)
+    expect(wrapper.find('#retry-unpairs').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  // A proxy's page, or a connection that drops before the answer: the action still reports a failure.
+  // Bugs caught: 0, False positives: 0
+  it('reports a toggle or unpair whose answer cannot be read', async () => {
+    const wrapper = await mountManager()
+    apiFetch.mockResolvedValueOnce({ status: 502, ok: false, json: async () => { throw new SyntaxError('Unexpected token <') } })
+    await wrapper.get('#toggle-c2').trigger('change')
+    await flushPromises()
+    expect(wrapper.get('.alert-danger').text()).toBe('pin.client_change_failed')
+
+    wrapper.vm.showUnpairMessage = true
+    apiFetch.mockRejectedValueOnce(new Error('offline'))
+    await wrapper.findAll('.client-row')[1].get('.btn-danger').trigger('click')
+    await flushPromises()
+    expect(wrapper.vm.showUnpairMessage).toBe(false)
+    expect(wrapper.get('.alert-danger').text()).toBe('pin.client_change_failed')
     wrapper.unmount()
   })
 
@@ -738,5 +768,30 @@ describe('pairing page', () => {
     await flushPromises()
     expect(wrapper.get('.otp-display').text()).toBe('pin.otp_expired')
     wrapper.unmount()
+  })
+})
+
+describe('theme without browser storage', () => {
+  // The pairing page loads its theme before it mounts: a browser that denies storage must still show it.
+  // Bugs caught: 0, False positives: 0
+  it('falls back to the system theme when both storages throw', () => {
+    const local = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+    const session = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage')
+    const denied = {
+      configurable: true,
+      get() {
+        throw new DOMException('denied', 'SecurityError')
+      },
+    }
+    vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: true, addEventListener: vi.fn() })))
+    Object.defineProperty(globalThis, 'localStorage', denied)
+    Object.defineProperty(globalThis, 'sessionStorage', denied)
+    try {
+      expect(() => loadAutoTheme()).not.toThrow()
+      expect(document.documentElement.dataset.theme).toBe('dark')
+    } finally {
+      Object.defineProperty(globalThis, 'localStorage', local)
+      Object.defineProperty(globalThis, 'sessionStorage', session)
+    }
   })
 })

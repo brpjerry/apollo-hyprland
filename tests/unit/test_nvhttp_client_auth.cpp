@@ -628,6 +628,37 @@ TEST_F(UnsavableClientStateTest, RetryingAnUnpairRetriesItsSave) {
   EXPECT_EQ(nvhttp::get_all_clients().at(0).at("uuid"), first_uuid);
 }
 
+// The Web UI's retry must save the removal it shows as unsaved, not unpair the clients the admin kept.
+// Bugs caught: 0, False positives: 0
+TEST_F(UnsavableClientStateTest, RetryingPendingUnpairsOnlySavesThem) {
+  ASSERT_TRUE(nvhttp::unpair_client(uuid).applied);  // in effect, not saved
+  const auto still_unsaved = nvhttp::retry_pending_unpairs();
+  EXPECT_TRUE(still_unsaved.applied);
+  EXPECT_FALSE(still_unsaved.saved);
+  expect_state_file_untouched();
+
+  {
+    std::ofstream out(state_file);
+    out << "{}";
+  }
+  EXPECT_TRUE(nvhttp::retry_pending_unpairs());
+  bool pending = true;
+  ASSERT_EQ(nvhttp::get_all_clients(&pending).size(), 1);
+  EXPECT_FALSE(pending);
+
+  // A client paired since then keeps its pairing through another retry, and so does the one that was kept.
+  const auto new_uuid = nvhttp::test_support::add_client("new", other_credentials.x509, true);
+  ASSERT_FALSE(new_uuid.empty());
+  EXPECT_TRUE(nvhttp::retry_pending_unpairs());
+  EXPECT_TRUE(nvhttp::test_support::authorize_client_certificate(other_credentials.x509));
+  nvhttp::test_support::reset_client_state();
+  nvhttp::test_support::reload_client_state();
+  const auto clients = nvhttp::get_all_clients();
+  ASSERT_EQ(clients.size(), 2);
+  EXPECT_EQ(clients.at(0).at("uuid"), first_uuid);
+  EXPECT_EQ(clients.at(1).at("uuid"), new_uuid);
+}
+
 // Bugs caught: 0, False positives: 0
 TEST_F(UnsavableClientStateTest, OnlyUnsavedRemovalsArePendingUnpairs) {
   // A grant that couldn't be saved was undone: nothing is pending, and an unknown client is just not found.
@@ -728,6 +759,15 @@ TEST(ClientChangeTest, ASuccessfulSecondSaveHoldsARevocationThatStayedInEffect) 
     "The settings change is in effect but could not be saved, and will be undone on restart. Enabling the client could not be saved, so it was not made."
   );
   EXPECT_TRUE(nvhttp::combine_client_changes(saved, true, saved).partly.empty());
+  // The settings were saved, then the disable's save failed: only the disable is undone on restart.
+  const auto disable_unsaved = nvhttp::combine_client_changes(saved, false, kept_unsaved);
+  EXPECT_FALSE(disable_unsaved);
+  EXPECT_TRUE(disable_unsaved.applied);
+  EXPECT_FALSE(disable_unsaved.saved);
+  EXPECT_EQ(
+    disable_unsaved.partly,
+    "The settings change was made and saved. Disabling the client is in effect but could not be saved, and will be undone on restart."
+  );
   // Both saves failing is a failure to save.
   const auto both_unsaved = nvhttp::combine_client_changes(kept_unsaved, false, kept_unsaved);
   EXPECT_TRUE(both_unsaved.applied);

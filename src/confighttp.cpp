@@ -1936,6 +1936,33 @@ namespace confighttp {
   }
 
   /**
+   * @brief Retry saving the removal of clients unpaired while the state file couldn't be saved.
+   *
+   * Unpairs nothing else: clients paired now keep their pairing.
+   *
+   * @param response The HTTP response object.
+   * @param request The HTTP request object.
+   *
+   * @api_examples{/api/clients/retry-unpairs|:| POST|:| null}
+   */
+  void retryUnpairs(const resp_https_t &response, const req_https_t &request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+
+    std::string client_id = get_client_id(request);
+    if (!validate_csrf_token(response, request, client_id)) {
+      return;
+    }
+
+    print_req(request);
+
+    nlohmann::json output_tree;
+    report_client_change(output_tree, nvhttp::retry_pending_unpairs());
+    send_response(response, output_tree);
+  }
+
+  /**
    * @brief Unpair all clients.
    * @param response The HTTP response object.
    * @param request The HTTP request object.
@@ -3291,6 +3318,7 @@ namespace confighttp {
     server.resource["^/api/apps/reorder$"]["POST"] = reorderApps;  // Apollo
     server.resource["^/api/clients/disconnect$"]["POST"] = disconnect;  // Apollo
     server.resource["^/api/clients/list$"]["GET"] = getClients;
+    server.resource["^/api/clients/retry-unpairs$"]["POST"] = retryUnpairs;
     server.resource["^/api/clients/unpair$"]["POST"] = unpair;
     server.resource["^/api/clients/unpair-all$"]["POST"] = unpairAll;
     server.resource["^/api/clients/update$"]["POST"] = updateClient;

@@ -114,7 +114,7 @@ namespace nvhttp {
   struct client_change_t {
     bool applied = false;  ///< The change is in effect (false also when the client wasn't found).
     bool saved = true;  ///< The state file holds the change (true when nothing needed saving).
-    std::string partly;  ///< For a request of several steps of which only some took effect: what happened to each.
+    std::string partly;  ///< For a request of several steps with different outcomes (in effect, or saved): each step's.
 
     /**
      * @brief Whether the whole change is in effect and saved.
@@ -133,8 +133,9 @@ namespace nvhttp {
    * @param settings Outcome of the settings edit.
    * @param enabled Whether the request enabled the client (false: disabled it).
    * @param enable Outcome of enabling or disabling.
-   * @return The request's outcome: in effect and saved when both steps are. When only one step took effect, `applied`
-   * is true, `saved` says whether that step is saved, and `partly` describes both steps.
+   * @return The request's outcome: in effect and saved when both steps are. When the steps' outcomes differ (only one
+   * took effect, or only one was saved), `applied` is true, `saved` says whether every step that took effect is
+   * saved, and `partly` describes each step.
    */
   client_change_t combine_client_changes(const client_change_t &settings, bool enabled, const client_change_t &enable);
 
@@ -513,6 +514,16 @@ namespace nvhttp {
    * @examples_end
    */
   client_change_t erase_all_clients();
+
+  /**
+   * @brief Retry saving the client state while clients unpaired earlier are not saved as removed yet.
+   *
+   * Removes nothing: only the removals already in effect are written. Succeeds at once when another save has
+   * written them since.
+   *
+   * @return Whether the removals are saved now (`applied` is always true).
+   */
+  client_change_t retry_pending_unpairs();
 
   /**
    * @brief      Stops a session.

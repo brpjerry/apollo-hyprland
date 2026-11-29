@@ -1,5 +1,18 @@
-const getStoredTheme = () => localStorage.getItem('theme')
-const setStoredTheme = theme => localStorage.setItem('theme', theme)
+// A browser can deny storage (even reading `localStorage` can throw): the page then follows the system theme.
+const getStoredTheme = () => {
+    try {
+        return localStorage.getItem('theme')
+    } catch {
+        return null
+    }
+}
+const setStoredTheme = theme => {
+    try {
+        localStorage.setItem('theme', theme)
+    } catch {
+        // The chosen theme still applies to this page.
+    }
+}
 
 export const getPreferredTheme = () => {
     const storedTheme = getStoredTheme()

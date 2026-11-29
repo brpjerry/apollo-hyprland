@@ -743,6 +743,7 @@
     "client_list_refresh_failed": "Could not refresh paired clients. Reload the page to see the current list.",
     "device_management_warning": "The first paired device will have full permissions by default. Other newly paired devices will have limited permissions set by default.",
     "save_client_error": "Error while saving client: ",
+    "retry_unpair_save": "Retry saving removed clients",
     "unpair_all": "Unpair All",
     "unpair_all_success": "All devices unpaired.",
     "unpair_all_error": "Error while unpairing",
