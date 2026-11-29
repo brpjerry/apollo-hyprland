@@ -256,6 +256,7 @@ namespace {
    */
   struct fake_priority_backend_t {
     tp::rtkit_result_e rtkit_result {tp::rtkit_result_e::unavailable};  ///< What RTKit answers.
+    int transient_failures {0};  ///< Requests answered `failed` before RTKit answers rtkit_result.
     int lowest_allowed {0};  ///< Lowest nice level set_nice accepts; lower ones fail with EACCES.
     int floor {20};  ///< What nice_floor reports.
     int current {0};  ///< What current_nice reports.
@@ -272,10 +273,10 @@ namespace {
     tp::backend_t backend() {
       return {
         .rtkit = [this](pid_t, int, std::string &error) {
-          ++rtkit_calls;
+          const int call = rtkit_calls++;
           std::this_thread::sleep_for(rtkit_delay);
           error = "The name is not activatable";
-          return rtkit_result;
+          return call < transient_failures ? tp::rtkit_result_e::failed : rtkit_result;
         },
         .set_nice = [this](pid_t, int nice) {
           std::lock_guard lock {mutex};
@@ -394,6 +395,28 @@ TEST(ThreadPriorityTest, ThreadsStartingTogetherAskMissingRtkitOnce) {
     thread.join();
   }
   EXPECT_EQ(fake.rtkit_calls.load(), 1);
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(ThreadPriorityTest, ThreadsStartingTogetherAskOneAtATimeAfterATransientFailure) {
+  // The first probe fails (out of file descriptors, say); the waiting threads must not all ask at once after it.
+  fake_priority_backend_t fake;
+  fake.transient_failures = 1;
+  fake.lowest_allowed = -20;
+  fake.rtkit_delay = std::chrono::milliseconds(50);
+  tp::adjuster_t adjuster {fake.backend()};
+
+  std::vector<std::thread> threads;
+  for (int i = 0; i < 4; ++i) {
+    threads.emplace_back([&adjuster, i]() {
+      adjuster.apply(i + 1, -10, "test");
+    });
+  }
+  for (auto &thread : threads) {
+    thread.join();
+  }
+  // The failed probe, then the one that finds RTKit missing; the other two use what it found.
+  EXPECT_EQ(fake.rtkit_calls.load(), 2);
 }
 
 // Bugs caught: 0, False positives: 0

@@ -719,15 +719,11 @@ namespace platf {
     }
 
     outcome_t adjuster_t::apply(pid_t tid, int nice, std::string_view thread_name) {
-      // Streaming threads start together: the first one finds out whether RTKit is there while the others wait.
-      if (nice < 0) {
-        std::optional<outcome_t> first;
-        std::call_once(first_raise_, [&]() {
-          first = apply_request(tid, nice, thread_name);
-        });
-        if (first) {
-          return *first;
-        }
+      // Streaming threads start together: one at a time finds out whether RTKit is there while the others wait. A
+      // transient failure leaves that open, so the next waiting thread asks in turn rather than all at once.
+      if (nice < 0 && !rtkit_known_.load(std::memory_order_acquire)) {
+        std::lock_guard lock {probe_mutex_};
+        return apply_request(tid, nice, thread_name);
       }
       return apply_request(tid, nice, thread_name);
     }
@@ -738,9 +734,11 @@ namespace platf {
         std::string error;
         switch (backend_.rtkit(tid, nice, error)) {
           case rtkit_result_e::ok:
+            rtkit_known_.store(true, std::memory_order_release);
             BOOST_LOG(debug) << "RTKit set thread ["sv << thread_name << "] to nice "sv << nice;
             return {method_e::rtkit, nice, false};
           case rtkit_result_e::unavailable:
+            rtkit_known_.store(true, std::memory_order_release);
             if (!rtkit_unavailable_.exchange(true)) {
               BOOST_LOG(info) << "RTKit is not available ("sv << error << "); thread priorities are set with setpriority()"sv;
             }

@@ -265,7 +265,8 @@ namespace platf {
      * @brief Carries out thread priority requests, logging each kind of failure once per process.
      *
      * Negative nice levels (higher priority) are asked of RTKit first. Once RTKit turns out to be missing it is not
-     * asked again; the first such request runs alone, so threads that start together ask it once. Otherwise, and
+     * asked again; until RTKit has answered (set a level, or turned out missing) such requests run one at a time,
+     * so threads that start together ask a missing RTKit once, even after a transient failure. Otherwise, and
      * for nice levels of 0 and above, setpriority() is used. When it is refused and RLIMIT_NICE allows a level
      * between the requested one and 0 that is better than the thread's current one (which it may have inherited),
      * that level is set instead. A refusal is logged as a warning once, with what would grant the priority, and at
@@ -292,7 +293,7 @@ namespace platf {
 
     private:
       /**
-       * @brief Carry out one request; apply() serializes the first request for a higher priority.
+       * @brief Carry out one request; apply() serializes requests for a higher priority until RTKit has answered.
        *
        * @param tid Kernel thread id.
        * @param nice Requested nice level.
@@ -302,7 +303,8 @@ namespace platf {
       outcome_t apply_request(pid_t tid, int nice, std::string_view thread_name);
 
       backend_t backend_;  ///< System calls in use.
-      std::once_flag first_raise_;  ///< The first request for a higher priority finds out whether RTKit is there.
+      std::mutex probe_mutex_;  ///< Held by a request for a higher priority until RTKit has answered.
+      std::atomic<bool> rtkit_known_ {false};  ///< RTKit set a level or was found missing: requests run concurrently.
       std::atomic<bool> rtkit_unavailable_ {false};  ///< RTKit was found missing; not asked again.
       std::atomic<bool> warned_ {false};  ///< The refusal warning was logged.
     };
