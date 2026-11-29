@@ -12,6 +12,10 @@
 # See https://github.com/LizardByte/.github/blob/master/renovate/README.md#cpm-package-lock for annotation instructions.
 
 set(PATCH_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/patches")
+# Editing a patch reconfigures, so the patch digests below change and the patch step runs again: without this, an
+# incremental build would keep building the sources the old patch produced.
+file(GLOB APOLLO_DEPENDENCY_PATCHES CONFIGURE_DEPENDS "${PATCH_DIRECTORY}/*.patch")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${APOLLO_DEPENDENCY_PATCHES})
 
 # Boost
 # renovate: datasource=github-release-attachments depName=boostorg/boost
