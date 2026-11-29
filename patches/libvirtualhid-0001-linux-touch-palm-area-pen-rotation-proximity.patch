@@ -21,15 +21,16 @@ LizardByte/libvirtualhid dd8153df:
   tip lifted, held buttons released and pressed again when it returns),
   in a frame of its own. A tool change takes the old tool out first, and
   a tool whose release was written but not synced finishes leaving
-  before it comes back.
+  before it comes back. Buttons wait until a tool's entry is synced, so
+  a press never reaches a tool that is replaced before then.
 - Test hooks that run a sequence of operations on a pipe-backed (or a
   fake, failing) touchscreen or pen tablet.
 ---
  src/include/libvirtualhid/types.hpp                |   8 +
- src/platform/linux/uhid_backend.cpp                | 226 ++++++++++++++++++++-
- .../include/fixtures/linux_backend_test_hooks.hpp  |  71 +++++++
- tests/fixtures/linux_backend_test_hooks.cpp        |  58 ++++++
- 4 files changed, 354 insertions(+), 9 deletions(-)
+ src/platform/linux/uhid_backend.cpp                | 274 ++++++++++++++++++++-
+ .../include/fixtures/linux_backend_test_hooks.hpp  |  71 ++++++
+ tests/fixtures/linux_backend_test_hooks.cpp        |  58 +++++
+ 4 files changed, 401 insertions(+), 10 deletions(-)
 
 diff --git a/src/include/libvirtualhid/types.hpp b/src/include/libvirtualhid/types.hpp
 index 3cc6601..f24269b 100644
@@ -51,7 +52,7 @@ index 3cc6601..f24269b 100644
       * @brief Pointer transition represented by this tool state.
       */
 diff --git a/src/platform/linux/uhid_backend.cpp b/src/platform/linux/uhid_backend.cpp
-index 34d68e2..7d69046 100644
+index 34d68e2..99ce731 100644
 --- a/src/platform/linux/uhid_backend.cpp
 +++ b/src/platform/linux/uhid_backend.cpp
 @@ -93,6 +93,8 @@ namespace lvh::detail {
@@ -253,29 +254,38 @@ index 34d68e2..7d69046 100644
          if (const auto status = update_pen_tool(state.tool); !status.ok()) {
            return status;
          }
-@@ -2293,6 +2397,9 @@ namespace lvh::detail {
+@@ -2293,13 +2397,29 @@ namespace lvh::detail {
          if (const auto status = emit_pen_tilt(state); !status.ok()) {
            return status;
          }
+-        return sync();
 +        if (const auto status = emit_pen_rotation(state.rotation); !status.ok()) {
 +          return status;
 +        }
-         return sync();
++        if (const auto status = sync(); !status.ok()) {
++          return status;
++        }
++        if (proximity_ == Proximity::pending_in) {
++          proximity_ = Proximity::in;
++        }
++        return OperationStatus::success();
        }
  
-@@ -2300,6 +2407,11 @@ namespace lvh::detail {
+       OperationStatus button(PenButton button, bool pressed) override {
          if (!is_open()) {
            return OperationStatus::failure(ErrorCode::device_closed, "uinput pen tablet is closed");
          }
 +        held_buttons_[static_cast<std::size_t>(button)] = pressed;
 +        if (proximity_ != Proximity::in) {
-+          // libinput ignores buttons out of proximity; the button is pressed when the tool comes in.
++          // libinput ignores buttons out of proximity; the button is pressed when the tool comes in. A tool whose entry
++          // is not synced yet gets it with the frame that completes the entry, so it cannot land on a tool that is
++          // replaced before then.
 +          return OperationStatus::success();
 +        }
          if (const auto status = emit_event(EV_KEY, static_cast<std::uint16_t>(pen_button_to_linux(button)), pressed ? 1 : 0); !status.ok()) {
            return status;
          }
-@@ -2323,17 +2435,101 @@ namespace lvh::detail {
+@@ -2323,17 +2443,138 @@ namespace lvh::detail {
          return emit_event(EV_KEY, static_cast<std::uint16_t>(tool_code), value);
        }
  
@@ -286,6 +296,10 @@ index 34d68e2..7d69046 100644
 +        if (tool == PenToolType::unchanged || (proximity_ == Proximity::in && tool == last_tool_)) {
            return OperationStatus::success();
          }
++        if (proximity_ == Proximity::pending_in && tool == last_tool_) {
++          // Its entry was written but not synced: this frame completes it, with the buttons as they are now.
++          return emit_button_state();
++        }
 +        // libinput needs the old tool out of proximity, in its own frame, before the new one comes in. That includes
 +        // the same tool whose way out was written but not synced: its release and return must not share a frame.
 +        if (const auto status = leave_proximity(); !status.ok()) {
@@ -295,7 +309,8 @@ index 34d68e2..7d69046 100644
            return status;
          }
 +        last_tool_ = tool;
-+        proximity_ = Proximity::in;
++        // In once the frame is synced; until then button changes wait, so they reach this tool only.
++        proximity_ = Proximity::pending_in;
 +        return emit_held_buttons(1);
 +      }
 +
@@ -319,8 +334,9 @@ index 34d68e2..7d69046 100644
 +        if (const auto status = emit_event(EV_ABS, ABS_PRESSURE, 0); !status.ok()) {
 +          return status;
 +        }
-+        // Buttons still held stay held, and are pressed again when the tool comes back.
-+        if (const auto status = emit_held_buttons(0); !status.ok()) {
++        // Buttons still held stay held, and are pressed again when the tool comes back. An entry that was not synced
++        // may have pressed buttons that were released since, so all of them are released then.
++        if (const auto status = proximity_ == Proximity::pending_in ? emit_all_buttons(0) : emit_held_buttons(0); !status.ok()) {
 +          return status;
 +        }
          if (const auto status = emit_pen_tool(last_tool_, 0); !status.ok()) {
@@ -364,6 +380,37 @@ index 34d68e2..7d69046 100644
 +        return OperationStatus::success();
 +      }
 +
++      /**
++       * @brief Emit every button's held state.
++       *
++       * @return Emission status.
++       */
++      OperationStatus emit_button_state() {
++        for (std::size_t index = 0; index < held_buttons_.size(); ++index) {
++          const auto code = pen_button_to_linux(static_cast<PenButton>(index));
++          if (const auto status = emit_event(EV_KEY, static_cast<std::uint16_t>(code), held_buttons_[index] ? 1 : 0); !status.ok()) {
++            return status;
++          }
++        }
++        return OperationStatus::success();
++      }
++
++      /**
++       * @brief Emit one value for every button.
++       *
++       * @param value 1 to press them, 0 to release them.
++       * @return Emission status.
++       */
++      OperationStatus emit_all_buttons(std::int32_t value) {
++        for (std::size_t index = 0; index < held_buttons_.size(); ++index) {
++          const auto code = pen_button_to_linux(static_cast<PenButton>(index));
++          if (const auto status = emit_event(EV_KEY, static_cast<std::uint16_t>(code), value); !status.ok()) {
++            return status;
++          }
++        }
++        return OperationStatus::success();
++      }
++
 +      OperationStatus emit_pen_rotation(float rotation) {
 +        if (rotation < 0.0F) {
 +          if (rotation_sent_) {
@@ -380,7 +427,7 @@ index 34d68e2..7d69046 100644
          return OperationStatus::success();
        }
  
-@@ -2379,6 +2575,18 @@ namespace lvh::detail {
+@@ -2379,6 +2620,19 @@ namespace lvh::detail {
  
        std::string device_name_;
        PenToolType last_tool_ = PenToolType::unchanged;
@@ -390,6 +437,7 @@ index 34d68e2..7d69046 100644
 +      enum class Proximity : std::uint8_t {
 +        out,  ///< Out of proximity.
 +        in,  ///< In proximity.
++        pending_in,  ///< Entry written, its SYN_REPORT not yet.
 +        pending_out,  ///< Release written, its SYN_REPORT not yet.
 +      };
 +
