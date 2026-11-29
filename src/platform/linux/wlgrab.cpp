@@ -541,6 +541,12 @@ namespace wl {
         }
       } while (dmabuf.status == dmabuf_t::WAITING);
 
+      // Reopening the display would offer the same buffers: fail once instead of reinitializing in a loop.
+      if (dmabuf.status == dmabuf_t::FAILED) {
+        BOOST_LOG(error) << "[wlgrab] The compositor offers no buffer this capture can use; stopping"sv;
+        return platf::capture_e::capture_error;
+      }
+
       auto current_frame = dmabuf.current_frame;
       ++stats.frames_captured;
 

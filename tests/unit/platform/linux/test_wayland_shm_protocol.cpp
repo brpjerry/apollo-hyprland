@@ -489,6 +489,19 @@ TEST_F(WaylandShmProtocolTest, LateDmabufCopyFailureWithoutShmReinitializes) {
   EXPECT_EQ(capture->status, wl::dmabuf_t::REINIT);
 }
 
+// Bugs caught: 0, False positives: 0
+TEST_F(WaylandShmProtocolTest, NoUsableBufferTypeFailsInsteadOfReinitializing) {
+  // dma-bufs refused (an EGL display that can't import them) and no SHM to fall back to: reopening the display would
+  // offer the same, so capture must stop instead of reinitializing in a loop.
+  advertise_dmabuf = true;
+  capture->allow_dmabuf = false;
+  capture->listen(connection.manager, connection.dmabuf, nullptr, nullptr, connection.output);
+  ASSERT_TRUE(sync());
+  ASSERT_TRUE(sync());
+  EXPECT_EQ(copies, 0);
+  EXPECT_EQ(capture->status, wl::dmabuf_t::FAILED);
+}
+
 TEST_F(WaylandShmProtocolTest, FailureBeforeCopyDoesNotRetry) {
   hold_buffer_done = true;
   start();
@@ -609,12 +622,15 @@ TEST_F(WaylandShmProtocolTest, CapturedShmPixelsCanBeEncodedAsH264) {
   EXPECT_GT(packet->size, 0);
 }
 
-TEST_F(WaylandShmProtocolTest, MissingShmReinitializesWithoutIssuingCopy) {
+// Bugs caught: 0, False positives: 1
+TEST_F(WaylandShmProtocolTest, MissingShmFailsWithoutIssuingCopy) {
+  // No buffer type this capture can use: a reopened display would offer the same, so capture stops (FAILED) instead
+  // of reinitializing over and over.
   capture->listen(connection.manager, connection.dmabuf, nullptr, nullptr, connection.output);
   ASSERT_TRUE(sync());
   ASSERT_TRUE(sync());
   EXPECT_EQ(copies, 0);
   EXPECT_EQ(destroyed_frames, 1);
-  EXPECT_EQ(capture->status, wl::dmabuf_t::REINIT);
+  EXPECT_EQ(capture->status, wl::dmabuf_t::FAILED);
 }
 #endif

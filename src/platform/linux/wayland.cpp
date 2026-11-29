@@ -1011,15 +1011,17 @@ namespace wl {
         return;
       }
 
+      // GBM allocation won't start working on a reopened display either.
       BOOST_LOG(error) << "[wayland] DMA-BUF capture failed and no SHM fallback is available"sv;
       zwlr_screencopy_frame_v1_destroy(frame);
-      status = REINIT;
+      status = FAILED;
     } else if (shm_info.supported && shm.interface) {
       create_and_copy_shm(frame);
     } else {
+      // E.g. dma-bufs refused (an EGL display that can't import them) and no SHM: the same again after a reopen.
       BOOST_LOG(error) << "[wayland] No supported buffer types"sv;
       zwlr_screencopy_frame_v1_destroy(frame);
-      status = REINIT;
+      status = FAILED;
     }
   }
 

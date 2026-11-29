@@ -490,6 +490,7 @@ namespace wl {
       WAITING,  ///< Waiting for a frame
       READY,  ///< Frame is ready
       REINIT,  ///< Reinitialize the frame
+      FAILED,  ///< No usable buffer type, and reopening the display would not offer one: stop capturing
     };
 
     dmabuf_t();
