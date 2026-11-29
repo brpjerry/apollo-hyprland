@@ -356,6 +356,26 @@ TEST_F(LinuxTouchPenTest, ToolSwapFollowsWhatTheDeviceAccepted) {
 }
 
 // Bugs caught: 0, False positives: 0
+TEST_F(LinuxTouchPenTest, ButtonOnlyAfterARefusedSwapGoesToTheNewTool) {
+  start(nullptr);
+  auto &runtime = *platf::virtualhid::get_input_context(input).runtime;
+  platf::pen_update(client.get(), port(), pen(LI_TOUCH_EVENT_HOVER, LI_TOOL_TYPE_PEN));
+  // The device refuses the swap to the eraser, so it still has the pen (here: a new device, whose state is a pen).
+  ASSERT_TRUE(context().pen->close().ok());
+  platf::pen_update(client.get(), port(), pen(LI_TOUCH_EVENT_HOVER, LI_TOOL_TYPE_ERASER));
+  auto replaced = runtime.create_pen_tablet();
+  ASSERT_TRUE(replaced);
+  context().pen = std::move(replaced.pen_tablet);
+
+  // A button-only event for the eraser: the pen is taken out first, so the press waits for the eraser.
+  const auto before = context().pen->submit_count();
+  platf::pen_update(client.get(), port(), pen(LI_TOUCH_EVENT_BUTTON_ONLY, LI_TOOL_TYPE_UNKNOWN, 0, 0, 0, LI_PEN_BUTTON_PRIMARY));
+  EXPECT_EQ(context().pen->submit_count(), before + 2);
+  EXPECT_EQ(context().pen->last_submitted_tool().transition, lvh::PointerTransition::leave);
+  EXPECT_TRUE(context().pressed_pen_buttons.contains(lvh::PenButton::primary));
+}
+
+// Bugs caught: 0, False positives: 0
 TEST_F(LinuxTouchPenTest, PenRotationAndContactAreaReachLibvirtualhid) {
   // Bound by Hyprland, so the positions change units; rotation and contact area must still arrive.
   start(std::make_shared<fake_compositor_t>());
