@@ -475,7 +475,8 @@ namespace wl {
    * @return True when the frame is not empty and its byte count fits an int.
    */
   inline bool fits_gl_readback(int width, int height) {
-    return width > 0 && height > 0 && static_cast<std::int64_t>(width) * 4 * height <= std::numeric_limits<std::int32_t>::max();
+    // Divided rather than multiplied, so no width and height can overflow the check itself.
+    return width > 0 && height > 0 && width <= std::numeric_limits<std::int32_t>::max() / 4 / height;
   }
 
   /**
