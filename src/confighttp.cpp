@@ -1871,8 +1871,8 @@ namespace confighttp {
       if (input_tree.contains("enabled") && (change.applied || !input_tree.value("enabled", true))) {
         const bool enabled = input_tree.value("enabled", true);
         const auto enable_change = nvhttp::set_client_enabled(uuid, enabled);
-        // A disable that took effect is what the response reports as applied, even when a grant beside it was undone.
-        change = nvhttp::combine_client_changes(change, enabled, enable_change);
+        // A toggle alone reports its own outcome; with settings in the request, what happened to each step.
+        change = input_tree.contains("name") ? nvhttp::combine_client_changes(change, enabled, enable_change) : enable_change;
 
         // set_client_enabled() stops a disabled client's streams, also when the change couldn't be saved.
       }

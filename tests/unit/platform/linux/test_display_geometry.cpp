@@ -9,6 +9,8 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <cstdint>
+#include <utility>
 
 // local includes
 #include "src/platform/linux/display_geometry.h"
@@ -96,6 +98,7 @@ TEST(KmsDisplayEnumerationTest, NamesOtherThanTheConnectorNameAreInferred) {
   EXPECT_TRUE(output.name_inferred(""));
 }
 
+#ifdef SUNSHINE_BUILD_DRM
 /**
  * @brief Only connector type names give a compositor output's name to a DRM connector.
  */
@@ -113,6 +116,26 @@ TEST(KmsDisplayEnumerationTest, ConnectorTypesComeOnlyFromConnectorNames) {
     EXPECT_FALSE(connector_type_from_name(name));
   }
 }
+
+/**
+ * @brief A compositor output name gives its type and index to a DRM connector only when both parse completely.
+ */
+// Bugs caught: 0, False positives: 0
+TEST(KmsDisplayEnumerationTest, ConnectorNamesNeedATypeAndANumericIndex) {
+  using platf::kms::connector_from_name;
+  using connector_t = std::pair<std::uint32_t, std::uint32_t>;
+  EXPECT_EQ(connector_from_name("HDMI-A-2"), (connector_t {DRM_MODE_CONNECTOR_HDMIA, 2U}));
+  EXPECT_EQ(connector_from_name("DP-1"), (connector_t {DRM_MODE_CONNECTOR_DisplayPort, 1U}));
+  EXPECT_EQ(connector_from_name("eDP"), (connector_t {DRM_MODE_CONNECTOR_eDP, 1U}));
+  EXPECT_EQ(connector_from_name("Unknown14-3"), (connector_t {14U, 3U}));
+  EXPECT_EQ(connector_from_name("DP-0"), (connector_t {DRM_MODE_CONNECTOR_DisplayPort, 1U}));
+  // An index that is missing or not a number, or a name that isn't a connector type.
+  for (const auto *name : {"Unknown14-", "DP-", "DP-1a", "DP--1", "APOLLO-00000001", "HEADLESS-1", "-1"}) {
+    SCOPED_TRACE(name);
+    EXPECT_FALSE(connector_from_name(name));
+  }
+}
+#endif
 
 TEST(LinuxDisplayGeometryTest, EmptyAndInvalidMonitorsDoNotCreateAnInputDesktop) {
   platf::desktop_geometry_t desktop;

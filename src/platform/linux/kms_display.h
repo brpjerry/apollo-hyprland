@@ -17,13 +17,16 @@
 #include <utility>
 #include <vector>
 
-// lib includes
-#include <xf86drmMode.h>
+#ifdef SUNSHINE_BUILD_DRM
+  // lib includes
+  #include <xf86drmMode.h>
+#endif
 
 // local includes
 #include "display_geometry.h"
 
 namespace platf::kms {
+#ifdef SUNSHINE_BUILD_DRM
   /**
    * @brief The DRM connector type a compositor output name starts with (the part before its last dash).
    *
@@ -94,6 +97,32 @@ namespace platf::kms {
     }
     return std::nullopt;
   }
+
+  /**
+   * @brief Connector type and index of a compositor output name such as `HDMI-A-2` (index 2 of type HDMI-A).
+   *
+   * A name without a dash is index 1 of its type. After the last dash there must be a number; an index of 0 counts
+   * as 1, as DRM numbers connectors from 1.
+   *
+   * @param name Compositor output name.
+   * @return Type and index, or no value when the name isn't a connector name.
+   */
+  inline std::optional<std::pair<std::uint32_t, std::uint32_t>> connector_from_name(const std::string_view name) {
+    const auto dash = name.find_last_of('-');
+    if (dash == std::string_view::npos) {
+      const auto type = connector_type_from_name(name);
+      return type ? std::optional {std::pair {*type, std::uint32_t {1}}} : std::nullopt;
+    }
+    const auto digits = name.substr(dash + 1);
+    std::uint32_t index;
+    const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), index);
+    if (digits.empty() || error != std::errc {} || end != digits.data() + digits.size()) {
+      return std::nullopt;
+    }
+    const auto type = connector_type_from_name(name.substr(0, dash));
+    return type ? std::optional {std::pair {*type, std::max<std::uint32_t>(index, 1)}} : std::nullopt;
+  }
+#endif
 
   /**
    * @brief Connector identity and geometry for one KMS monitor.

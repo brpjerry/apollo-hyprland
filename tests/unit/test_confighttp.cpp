@@ -349,6 +349,7 @@ protected:
     server->resource["^/api/apps$"]["GET"] = confighttp::getApps;
     server->resource["^/api/apps$"]["POST"] = confighttp::saveApp;
     server->resource["^/api/apps/reorder$"]["POST"] = confighttp::reorderApps;
+    server->resource["^/api/clients/update$"]["POST"] = confighttp::updateClient;
     server->resource["^/login-test$"]["POST"] = confighttp::login;
     server->resource["^/logout-test$"]["POST"] = confighttp::logout;
     server->default_resource["GET"] = confighttp::getFallbackPage;
@@ -2440,6 +2441,18 @@ TEST_F(ConfigHttpTest, ReorderSaysWhetherEveryAppIsAtItsSubmittedPosition) {
   const auto saved = json::parse(file).at("apps");
   EXPECT_EQ(saved.at(0).at("uuid"), "b");
   EXPECT_EQ(saved.at(1).at("uuid"), "a");
+}
+
+// Bugs caught: 0, False positives: 0
+TEST_F(ConfigHttpTest, AToggleOfAnUnknownClientReportsNoSettingsChange) {
+  // The pairing page's switch sends only the UUID and the state: nothing about a settings edit belongs in the answer.
+  using json = nlohmann::json;
+  const auto response = client->request("POST", "/api/clients/update", json {{"uuid", "00000000-0000-4000-8000-000000000000"}, {"enabled", true}}.dump(), authenticated_json_headers());
+  ASSERT_EQ(response->status_code, "200 OK");
+  const auto body = json::parse(response->content.string());
+  EXPECT_EQ(body.at("status"), false);
+  EXPECT_FALSE(body.value("applied", false));
+  EXPECT_FALSE(body.contains("error"));
 }
 
 // Bugs caught: 0, False positives: 0

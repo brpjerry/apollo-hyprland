@@ -2031,28 +2031,18 @@ namespace platf {
     for (auto &monitor : monitors) {
       std::string_view name = monitor->name;
 
-      // Try to convert names in the format:
-      // {type}-{index}
-      // {index} is n'th occurrence of {type}
-      auto index_begin = name.find_last_of('-');
-
-      std::uint32_t index;
-      if (index_begin == std::string_view::npos) {
-        index = 1;
-      } else {
-        index = std::max<int64_t>(1, util::from_view(name.substr(index_begin + 1)));
-      }
-
-      const auto type = kms::connector_type_from_name(name.substr(0, index_begin));
-      if (!type) {
+      // Names in the format {type}-{index}, where {index} is the n'th occurrence of {type}.
+      const auto connector = kms::connector_from_name(name);
+      if (!connector) {
         // Not a connector name (a virtual or headless output): don't give its name to a DRM connector.
-        BOOST_LOG(debug) << "Not matching ["sv << name << "] to a DRM connector: not a connector type"sv;
+        BOOST_LOG(debug) << "Not matching ["sv << name << "] to a DRM connector: not a connector name"sv;
         continue;
       }
+      const auto [type, index] = *connector;
 
       for (auto &card_descriptor : cds) {
         for (auto &[_, monitor_descriptor] : card_descriptor.crtc_to_monitor) {
-          if (monitor_descriptor.index == index && monitor_descriptor.type == *type) {
+          if (monitor_descriptor.index == index && monitor_descriptor.type == type) {
             monitor_descriptor.viewport.output_name = monitor->name;
             monitor_descriptor.viewport.offset_x = monitor->viewport.offset_x;
             monitor_descriptor.viewport.offset_y = monitor->viewport.offset_y;

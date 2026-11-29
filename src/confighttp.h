@@ -223,6 +223,14 @@ namespace confighttp {
   void getApps(const resp_https_t &response, const req_https_t &request);
 
   /**
+   * @brief Update a paired client's settings, enable or disable it, or both.
+   *
+   * @param response HTTPS response receiving the outcome.
+   * @param request Authenticated, CSRF protected request with the client's `uuid`.
+   */
+  void updateClient(const resp_https_t &response, const req_https_t &request);
+
+  /**
    * @brief Reorder the applications by UUID; the response's `order_matched` says whether every UUID was found.
    *
    * @param response HTTPS response receiving the result.
