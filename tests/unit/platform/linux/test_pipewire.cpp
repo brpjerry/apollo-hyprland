@@ -26,6 +26,7 @@
   #include <sys/prctl.h>
   #include <sys/socket.h>
   #include <sys/stat.h>
+  #include <sys/wait.h>
   #include <unistd.h>
 
   // local includes
@@ -171,7 +172,18 @@ namespace {
       status = pclose(pipe);
     }
     if (status != 0) {
-      output += "\n(stack collection did not finish cleanly, status " + std::to_string(status) + ")";
+      std::string how;
+      if (status == -1) {
+        how = "could not start or wait for the collector";
+      } else if (WIFEXITED(status)) {
+        // timeout(1) exits 124 when it stopped the collector, 127 when eu-stack is not installed.
+        how = "exit code " + std::to_string(WEXITSTATUS(status));
+      } else if (WIFSIGNALED(status)) {
+        how = "killed by signal " + std::to_string(WTERMSIG(status));
+      } else {
+        how = "wait status " + std::to_string(status);
+      }
+      output += "\n(stack collection did not finish cleanly: " + how + ")";
     }
     return output.empty() ? std::string {"(eu-stack produced no output)"} : output;
   }
