@@ -754,6 +754,11 @@ TEST_P(WlrCaptureLiveTest, FractionalRefreshOutputIsCapturedAtItsRate) {
             << " ms, p99 " << p99 << " ms, max " << intervals_ms.back() << " ms, " << outliers << " outside half to one and a half intervals" << std::endl;
 
   EXPECT_NEAR(fps, 59.94, 0.5);
+  // The rate above leaves out long intervals; frames delivered over the whole sample catch a stream that keeps
+  // missing refreshes (alternating one and two refreshes is 40 fps).
+  const double delivered_fps = static_cast<double>(intervals_ms.size()) / std::chrono::duration<double>(pushed.back() - pushed[warmup]).count();
+  std::cout << "delivered " << delivered_fps << " fps over the whole sample" << std::endl;
+  EXPECT_NEAR(delivered_fps, 59.94, 3.0);
   EXPECT_EQ(run.non_monotonic, 0);
   // A shared runner can deschedule the test for a few milliseconds: the tight bounds are for a quiet machine.
   if (std::getenv("APOLLO_TEST_BENCHMARK")) {
