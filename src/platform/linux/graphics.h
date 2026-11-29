@@ -6,6 +6,7 @@
 
 // standard includes
 #include <array>
+#include <atomic>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -391,6 +392,109 @@ namespace gbm {
 
 namespace egl {
   /**
+   * @brief The EGL functions dma-buf import uses, resolved once for the process and never changed afterwards.
+   * @details glad only loads these when it loads for a display (gladLoaderLoadEGL(display)), which rewrites all of its
+   *          process-wide pointers while other threads may be calling through them, and lets one display's version
+   *          decide what the next one gets. eglGetProcAddress() returns the same entry points for every display
+   *          (EGL 1.5 and client-extension functions don't depend on it), so they are resolved here instead; glad's
+   *          table is only ever loaded once, without a display, at startup (platf::init()).
+   */
+  struct dmabuf_functions_t {
+    PFNEGLCREATEIMAGEPROC create_image = nullptr;  ///< eglCreateImage() (EGL 1.5).
+    PFNEGLDESTROYIMAGEPROC destroy_image = nullptr;  ///< eglDestroyImage() (EGL 1.5).
+    PFNEGLQUERYDMABUFFORMATSEXTPROC query_formats = nullptr;  ///< eglQueryDmaBufFormatsEXT().
+    PFNEGLQUERYDMABUFMODIFIERSEXTPROC query_modifiers = nullptr;  ///< eglQueryDmaBufModifiersEXT().
+
+    /**
+     * @brief Whether every function was found.
+     *
+     * @return True when dma-bufs can be imported and queried.
+     */
+    bool complete() const {
+      return create_image && destroy_image && query_formats && query_modifiers;
+    }
+  };
+
+  /**
+   * @brief Resolve the dma-buf functions through a lookup function.
+   *
+   * @param get_proc eglGetProcAddress() or a test double.
+   * @return The functions found.
+   */
+  dmabuf_functions_t resolve_dmabuf_functions(const std::function<void *(const char *)> &get_proc);
+
+  /**
+   * @brief The process's dma-buf functions, resolved with eglGetProcAddress() on first use (thread-safe, once).
+   *
+   * @return Functions that never change afterwards.
+   */
+  const dmabuf_functions_t &dmabuf_functions();
+
+  /**
+   * @brief Loads glad's process-wide EGL function table once, for the first display that can import dma-bufs.
+   * @details Startup loads only EGL 1.0 and client functions (gladLoaderLoadEGL(NULL) in platf::init()); core functions
+   *          such as eglBindAPI() need a display. Loading for every display rewrote the table while other threads called
+   *          through it. Now displays are opened under a lock until the first accepted display has loaded the table;
+   *          after that it never changes, so later displays need no lock. make_display() only accepts EGL 1.5 displays
+   *          with the dma-buf extensions, so the first one's table serves them all.
+   */
+  class egl_table_loader_t {
+  public:
+    /**
+     * @brief Function that loads the table for a display, returning nonzero on success (gladLoaderLoadEGL).
+     */
+    using load_fn = std::function<int(EGLDisplay)>;
+
+    /**
+     * @brief Create a loader.
+     *
+     * @param load Function that loads the table.
+     */
+    explicit egl_table_loader_t(load_fn load):
+        load {std::move(load)} {
+    }
+
+    /**
+     * @brief Lock to hold while opening a display: held until the table is loaded, empty afterwards.
+     *
+     * @return The lock.
+     */
+    [[nodiscard]] std::unique_lock<std::mutex> lock_until_loaded() {
+      std::unique_lock lock {mutex, std::defer_lock};
+      if (!loaded.load(std::memory_order_acquire)) {
+        lock.lock();
+      }
+      return lock;
+    }
+
+    /**
+     * @brief Load the table for an accepted display unless it is loaded already.
+     *
+     * @param display Initialized display.
+     * @param held The lock from lock_until_loaded().
+     * @return True when the table is loaded.
+     */
+    bool ensure_loaded(EGLDisplay display, const std::unique_lock<std::mutex> &held) {
+      if (loaded.load(std::memory_order_acquire)) {
+        return true;
+      }
+      if (!held.owns_lock() || held.mutex() != &mutex) {
+        return false;
+      }
+      if (load(display) == 0) {
+        return false;
+      }
+      loaded.store(true, std::memory_order_release);
+      return true;
+    }
+
+  private:
+    load_fn load;
+    std::mutex mutex;
+    std::atomic<bool> loaded {false};
+  };
+
+  /**
    * @brief Owning pointer for an EGL display connection.
    */
   using display_t = util::dyn_safe_ptr_v2<void, EGLBoolean, &eglTerminate>;
@@ -441,31 +545,31 @@ namespace egl {
 #ifndef DOXYGEN
   KITTY_USING_MOVE_T(rgb_t, rgb_img_t, , {
     if (el.xrgb8) {
-      eglDestroyImage(el.display, el.xrgb8);
+      dmabuf_functions().destroy_image(el.display, el.xrgb8);
     }
   });
 
   KITTY_USING_MOVE_T(nv12_t, nv12_img_t, , {
     if (el.r8) {
-      eglDestroyImage(el.display, el.r8);
+      dmabuf_functions().destroy_image(el.display, el.r8);
     }
 
     if (el.bg88) {
-      eglDestroyImage(el.display, el.bg88);
+      dmabuf_functions().destroy_image(el.display, el.bg88);
     }
   });
 
   KITTY_USING_MOVE_T(yuv444_t, yuv444_img_t, , {
     if (el.r8) {
-      eglDestroyImage(el.display, el.r8);
+      dmabuf_functions().destroy_image(el.display, el.r8);
     }
 
     if (el.g8) {
-      eglDestroyImage(el.display, el.g8);
+      dmabuf_functions().destroy_image(el.display, el.g8);
     }
 
     if (el.b8) {
-      eglDestroyImage(el.display, el.b8);
+      dmabuf_functions().destroy_image(el.display, el.b8);
     }
   });
 
@@ -509,67 +613,6 @@ namespace egl {
     std::uint64_t modifier;  ///< DRM format modifier describing the buffer layout.
     std::array<std::uint32_t, 4> pitches;  ///< Row stride in bytes for each DMA-BUF plane.
     std::array<std::uint32_t, 4> offsets;  ///< Byte offset to the first pixel for each DMA-BUF plane.
-  };
-
-  /**
-   * @brief Serializes opening EGL displays and loading glad's EGL function pointers for them.
-   * @details glad keeps EGL's function pointers in process-wide variables, and loading them for a display writes all
-   *          of them. Loading for every display (the encoder's converter opens one while capture calls eglCreateImage()
-   *          on another thread) wrote them while they were read. Now displays are opened under one lock, and a display
-   *          loads only while a function displays need is still missing: once a display has provided all of them (EGL
-   *          1.5 core image functions and the dma-buf modifier queries), later displays use them as they are. A display
-   *          that lacks some (e.g. EGL 1.4) does not stop a later one from loading them.
-   */
-  class egl_loader_t {
-  public:
-    /**
-     * @brief Function that loads the EGL functions for a display, returning nonzero on success.
-     */
-    using load_fn = std::function<int(EGLDisplay)>;
-
-    /**
-     * @brief Function that reports whether every EGL function displays need is loaded.
-     */
-    using complete_fn = std::function<bool()>;
-
-    /**
-     * @brief Create a loader.
-     *
-     * @param load Function that loads the EGL functions (gladLoaderLoadEGL).
-     * @param complete Whether the functions displays need are all loaded.
-     */
-    egl_loader_t(load_fn load, complete_fn complete):
-        load {std::move(load)},
-        complete {std::move(complete)} {
-    }
-
-    /**
-     * @brief Lock to hold while a display is opened, initialized and loaded for.
-     *
-     * @return Held lock.
-     */
-    [[nodiscard]] std::unique_lock<std::mutex> lock() {
-      return std::unique_lock {mutex};
-    }
-
-    /**
-     * @brief Load the functions for a display unless every function displays need is loaded already.
-     *
-     * @param display Initialized display.
-     * @param held The lock from lock(), held by the caller.
-     * @return True when nothing was missing or the load succeeded.
-     */
-    bool ensure_loaded(EGLDisplay display, const std::unique_lock<std::mutex> &held) {
-      if (!held.owns_lock() || held.mutex() != &mutex) {
-        return false;
-      }
-      return complete() || load(display) != 0;
-    }
-
-  private:
-    load_fn load;
-    complete_fn complete;
-    std::mutex mutex;
   };
 
   /**

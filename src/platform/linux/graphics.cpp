@@ -493,6 +493,23 @@ namespace egl {
     return eglGetError() != EGL_SUCCESS;
   }
 
+  dmabuf_functions_t resolve_dmabuf_functions(const std::function<void *(const char *)> &get_proc) {
+    return {
+      .create_image = reinterpret_cast<PFNEGLCREATEIMAGEPROC>(get_proc("eglCreateImage")),
+      .destroy_image = reinterpret_cast<PFNEGLDESTROYIMAGEPROC>(get_proc("eglDestroyImage")),
+      .query_formats = reinterpret_cast<PFNEGLQUERYDMABUFFORMATSEXTPROC>(get_proc("eglQueryDmaBufFormatsEXT")),
+      .query_modifiers = reinterpret_cast<PFNEGLQUERYDMABUFMODIFIERSEXTPROC>(get_proc("eglQueryDmaBufModifiersEXT")),
+    };
+  }
+
+  const dmabuf_functions_t &dmabuf_functions() {
+    // Initialized once, thread-safely, and const afterwards: no thread ever sees it change.
+    static const dmabuf_functions_t functions = resolve_dmabuf_functions([](const char *name) {
+      return reinterpret_cast<void *>(eglGetProcAddress(name));
+    });
+    return functions;
+  }
+
   display_t make_display(std::variant<gbm::gbm_t::pointer, wl_display *, _XDisplay *> native_display) {
     int egl_platform;
     void *native_display_p;
@@ -515,17 +532,11 @@ namespace egl {
         return nullptr;
     }
 
-    // Opened under the loader's lock: another thread's first load must not rewrite eglInitialize() and friends while
-    // this one calls them (see egl_loader_t).
-    static egl_loader_t loader {
-      [](EGLDisplay initialized) {
-        return gladLoaderLoadEGL(initialized);
-      },
-      [] {
-        return eglCreateImage && eglDestroyImage && eglQueryDmaBufFormatsEXT && eglQueryDmaBufModifiersEXT;
-      }
-    };
-    const auto lock = loader.lock();
+    // See egl_table_loader_t: held until glad's EGL table has been loaded, so no thread reads it while it is written.
+    static egl_table_loader_t table_loader {[](EGLDisplay initialized) {
+      return gladLoaderLoadEGL(initialized);
+    }};
+    const auto load_lock = table_loader.lock_until_loaded();
 
     // Initialize EGL with the selected platform and its native display handle.
     EGLDisplay raw_display = EGL_NO_DISPLAY;
@@ -550,6 +561,17 @@ namespace egl {
       return nullptr;
     }
 
+    // Checked here, when capture picks its path, so that a display that can't import dma-bufs is never used for them
+    // (capture falls back to shared memory or fails once) instead of failing every frame and reopening.
+    if (major < 1 || (major == 1 && minor < 5)) {
+      BOOST_LOG(error) << "EGL "sv << major << '.' << minor << " display: dma-buf import needs EGL 1.5"sv;
+      return nullptr;
+    }
+    if (!dmabuf_functions().complete()) {
+      BOOST_LOG(error) << "EGL lacks eglCreateImage/eglDestroyImage or the dma-buf queries; can't import dma-bufs"sv;
+      return nullptr;
+    }
+
     const char *extension_st = eglQueryString(display.get(), EGL_EXTENSIONS);
     const char *version = eglQueryString(display.get(), EGL_VERSION);
     const char *vendor = eglQueryString(display.get(), EGL_VENDOR);
@@ -566,13 +588,13 @@ namespace egl {
     };
 
     for (auto ext : extensions) {
-      if (!std::string_view {extension_st}.contains(ext)) {
+      if (!extension_st || !std::string_view {extension_st}.contains(ext)) {
         BOOST_LOG(error) << "Missing extension: ["sv << ext << ']';
         return nullptr;
       }
     }
 
-    if (!loader.ensure_loaded(display.get(), lock)) {
+    if (!table_loader.ensure_loaded(display.get(), load_lock)) {
       BOOST_LOG(error) << "Failed to load EGL for an initialized display"sv;
       return nullptr;
     }
@@ -783,15 +805,11 @@ namespace egl {
    * @return Imported RGB image, or empty when import fails.
    */
   std::optional<rgb_t> import_source(display_t::pointer egl_display, const surface_descriptor_t &xrgb) {
-    if (!eglCreateImage) {
-      BOOST_LOG(error) << "Couldn't import RGB Image: no EGL 1.5 eglCreateImage() (EGL 1.4 displays aren't supported)"sv;
-      return std::nullopt;
-    }
     auto attribs = surface_descriptor_to_egl_attribs(xrgb);
 
     rgb_t rgb {
       egl_display,
-      eglCreateImage(egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attribs.data()),
+      dmabuf_functions().create_image(egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attribs.data()),
       gl::tex_t::make(1)
     };
 
@@ -896,17 +914,13 @@ namespace egl {
    * @return Imported NV12 image, or empty when import fails.
    */
   std::optional<nv12_t> import_target(display_t::pointer egl_display, std::array<file_t, nv12_img_t::num_fds> &&fds, const surface_descriptor_t &y, const surface_descriptor_t &uv) {
-    if (!eglCreateImage) {
-      BOOST_LOG(error) << "Couldn't import target image: no EGL 1.5 eglCreateImage() (EGL 1.4 displays aren't supported)"sv;
-      return std::nullopt;
-    }
     auto y_attribs = surface_descriptor_to_egl_attribs(y);
     auto uv_attribs = surface_descriptor_to_egl_attribs(uv);
 
     nv12_t nv12 {
       egl_display,
-      eglCreateImage(egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, y_attribs.data()),
-      eglCreateImage(egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, uv_attribs.data()),
+      dmabuf_functions().create_image(egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, y_attribs.data()),
+      dmabuf_functions().create_image(egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, uv_attribs.data()),
       gl::tex_t::make(2),
       gl::frame_buf_t::make(2),
       std::move(fds)
@@ -952,19 +966,15 @@ namespace egl {
     const surface_descriptor_t &u,
     const surface_descriptor_t &v
   ) {
-    if (!eglCreateImage) {
-      BOOST_LOG(error) << "Couldn't import target image: no EGL 1.5 eglCreateImage() (EGL 1.4 displays aren't supported)"sv;
-      return std::nullopt;
-    }
     auto y_attribs = surface_descriptor_to_egl_attribs(y);
     auto u_attribs = surface_descriptor_to_egl_attribs(u);
     auto v_attribs = surface_descriptor_to_egl_attribs(v);
 
     yuv444_t yuv444 {
       egl_display,
-      eglCreateImage(egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, y_attribs.data()),
-      eglCreateImage(egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, u_attribs.data()),
-      eglCreateImage(egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, v_attribs.data()),
+      dmabuf_functions().create_image(egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, y_attribs.data()),
+      dmabuf_functions().create_image(egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, u_attribs.data()),
+      dmabuf_functions().create_image(egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, v_attribs.data()),
       gl::tex_t::make(3),
       gl::frame_buf_t::make(3),
       std::move(fds)
