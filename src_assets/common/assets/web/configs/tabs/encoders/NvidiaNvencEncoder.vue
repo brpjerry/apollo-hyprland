@@ -35,7 +35,10 @@ const config = ref(props.config)
         <option value="driver_decides">{{ $t('config.nvenc_split_encode_driver_decides_def') }}</option>
         <option value="enabled">{{ $t('_common.enabled') }}</option>
       </select>
-      <div class="form-text">{{ $t('config.nvenc_split_encode_desc') }}</div>
+      <div class="form-text">
+        {{ $t('config.nvenc_split_encode_desc') }}
+        <template v-if="platform === 'linux'"><br>{{ $t('config.nvenc_split_encode_linux') }}</template>
+      </div>
     </div>
 
     <!-- Two-pass mode -->

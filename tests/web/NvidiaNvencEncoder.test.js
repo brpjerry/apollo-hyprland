@@ -23,6 +23,8 @@ describe('NVENC encoder settings', () => {
     expect(select.element.value).toBe(config.nvenc_split_encode)
     await select.setValue('enabled')
     expect(config.nvenc_split_encode).toBe('enabled')
+    // Only the native encoder reads it; Linux can fall back to FFmpeg's (a separate key, so en_US etc. show it too).
+    expect(wrapper.text()).toContain('config.nvenc_split_encode_linux')
     // The other Windows-only settings stay hidden.
     expect(wrapper.find('#nvenc_realtime_hags').exists()).toBe(false)
     wrapper.unmount()
@@ -32,6 +34,7 @@ describe('NVENC encoder settings', () => {
   it('keeps split frame encoding hidden on other platforms', () => {
     const { wrapper } = mountNvenc('macos')
     expect(wrapper.find('#nvenc_split_encode').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('config.nvenc_split_encode_linux')
     wrapper.unmount()
   })
 })
