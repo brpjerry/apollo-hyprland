@@ -10,17 +10,19 @@
 // test includes
 #include "../../../tests_common.h"
 
-// standard includes
-#include <algorithm>
-#include <cstdint>
-#include <optional>
-#include <vector>
+#ifdef __linux__
 
-// platform includes
-#include <linux/input.h>
+  // standard includes
+  #include <algorithm>
+  #include <cstdint>
+  #include <optional>
+  #include <vector>
 
-// lib includes
-#include <fixtures/linux_backend_test_hooks.hpp>
+  // platform includes
+  #include <linux/input.h>
+
+  // lib includes
+  #include <fixtures/linux_backend_test_hooks.hpp>
 
 namespace {
   using lvh::detail::test::LinuxInputEventRecord;
@@ -40,6 +42,8 @@ namespace {
         out.back().push_back(event);
       }
     }
+    // Nothing may be left unsent after the last SYN_REPORT.
+    EXPECT_TRUE(out.back().empty()) << out.back().size() << " events after the last SYN_REPORT";
     out.pop_back();
     return out;
   }
@@ -277,9 +281,41 @@ TEST(VirtualHidUinputDevicesTest, ContactAreaFollowsOrientationOnASquareViewport
   // Vertical: major 30 * 10.8 = 324 and minor 20 * 19.2 = 384, reported larger first.
   EXPECT_EQ(value(f[0], EV_ABS, ABS_MT_TOUCH_MAJOR), 384);
   EXPECT_EQ(value(f[0], EV_ABS, ABS_MT_TOUCH_MINOR), 324);
+  // The longer axis is the horizontal one now, and the orientation says so.
+  EXPECT_EQ(value(f[0], EV_ABS, ABS_MT_ORIENTATION), 90);
   // Horizontal: major 30 * 19.2 = 576 and minor 20 * 10.8 = 216.
   EXPECT_EQ(value(f[1], EV_ABS, ABS_MT_TOUCH_MAJOR), 576);
   EXPECT_EQ(value(f[1], EV_ABS, ABS_MT_TOUCH_MINOR), 216);
+  EXPECT_EQ(value(f[1], EV_ABS, ABS_MT_ORIENTATION), 90);
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(VirtualHidUinputDevicesTest, ContactAreaScalesTheWholeEllipse) {
+  // A 30 pixel circle on the square viewport is 576 x 324 on the device, whichever way the client says it points.
+  auto circle = contact(1, 30.0F, 30.0F, 45);
+  circle.viewport.width = circle.viewport.height = 1000;
+  // On a 16:9 viewport the scales are equal: a tilted ellipse keeps its axes and direction.
+  const auto tilted = contact(2, 30.0F, 20.0F, 30);
+  const auto tilted_left = contact(3, 30.0F, 20.0F, -30);
+  // Without a contact area the orientation is passed on as it is.
+  const auto no_area = contact(4, 0.0F, 0.0F, 45);
+  const auto result = lvh::detail::test::linux_uinput_touchscreen_steps_pipe({
+    {.contact = circle},
+    {.contact = tilted},
+    {.contact = tilted_left},
+    {.contact = no_area},
+  });
+  ASSERT_TRUE(result.status.ok()) << result.status.message();
+  const auto f = frames(result.events);
+  ASSERT_EQ(f.size(), 4u);
+  EXPECT_EQ(value(f[0], EV_ABS, ABS_MT_TOUCH_MAJOR), 576);
+  EXPECT_EQ(value(f[0], EV_ABS, ABS_MT_TOUCH_MINOR), 324);
+  EXPECT_EQ(value(f[0], EV_ABS, ABS_MT_ORIENTATION), 90);
+  EXPECT_EQ(value(f[1], EV_ABS, ABS_MT_TOUCH_MAJOR), 300);
+  EXPECT_EQ(value(f[1], EV_ABS, ABS_MT_TOUCH_MINOR), 200);
+  EXPECT_EQ(value(f[1], EV_ABS, ABS_MT_ORIENTATION), 30);
+  EXPECT_EQ(value(f[2], EV_ABS, ABS_MT_ORIENTATION), -30);
+  EXPECT_EQ(value(f[3], EV_ABS, ABS_MT_ORIENTATION), 45);
 }
 
 // Bugs caught: 0, False positives: 0
@@ -298,6 +334,18 @@ TEST(VirtualHidUinputDevicesTest, PenRotationIsAbsZ) {
   EXPECT_EQ(value(f[1], EV_ABS, ABS_Z), 270);  // 360 is 0
   // Unknown rotation leaves the axis alone.
   EXPECT_FALSE(value(f[2], EV_ABS, ABS_Z));
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(VirtualHidUinputDevicesTest, PenStartsUpright) {
+  using enum lvh::PenToolType;
+  // A client that never knows the rotation: the pen is upright (0 degrees), not at a raw 0 (90 degrees in libinput).
+  const auto result = lvh::detail::test::linux_uinput_pen_tablet_steps_pipe({tool_step(pen), tool_step(pen)});
+  ASSERT_TRUE(result.status.ok()) << result.status.message();
+  const auto f = frames(result.events);
+  ASSERT_EQ(f.size(), 2u);
+  EXPECT_EQ(value(f[0], EV_ABS, ABS_Z), 270);
+  EXPECT_FALSE(value(f[1], EV_ABS, ABS_Z));
 }
 
 // Bugs caught: 0, False positives: 0
@@ -370,6 +418,62 @@ TEST(VirtualHidUinputDevicesTest, PenButtonsFollowProximity) {
 }
 
 // Bugs caught: 0, False positives: 0
+TEST(VirtualHidUinputDevicesTest, ButtonPressedOutOfProximityGoesToTheNextTool) {
+  // What the Linux input does when a client switches tools and presses a button in the same event: the pen leaves
+  // first, so the press reaches the eraser only.
+  using enum lvh::PenToolType;
+  using enum lvh::PointerTransition;
+  const auto result = lvh::detail::test::linux_uinput_pen_tablet_steps_pipe({
+    tool_step(pen),
+    tool_step(pen, leave),
+    button_step(lvh::PenButton::primary, true),
+    tool_step(eraser),
+  });
+  ASSERT_TRUE(result.status.ok()) << result.status.message();
+  const auto f = frames(result.events);
+  ASSERT_EQ(f.size(), 3u);
+  EXPECT_FALSE(value(f[0], EV_KEY, BTN_STYLUS));
+  EXPECT_FALSE(value(f[1], EV_KEY, BTN_STYLUS));
+  const auto eraser_in = find(f[2], EV_KEY, BTN_TOOL_RUBBER, 1);
+  ASSERT_GE(eraser_in, 0);
+  EXPECT_GT(find(f[2], EV_KEY, BTN_STYLUS, 1), eraser_in);
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(VirtualHidUinputDevicesTest, FailedProximityOutIsSentAgain) {
+  using enum lvh::PenToolType;
+  using enum lvh::PointerTransition;
+  // The write that fails is the SYN_REPORT ending the first leave's frame.
+  const auto clean = lvh::detail::test::linux_uinput_pen_tablet_steps_fake({tool_step(pen), tool_step(pen, leave)}, -1);
+  ASSERT_FALSE(clean.events.empty());
+  ASSERT_EQ(clean.events.back().type, EV_SYN);
+  const auto failing_sync = static_cast<int>(clean.events.size());
+
+  const auto result = lvh::detail::test::linux_uinput_pen_tablet_steps_fake({tool_step(pen), tool_step(pen, leave), tool_step(pen, leave)}, failing_sync);
+  ASSERT_EQ(result.statuses.size(), 3u);
+  EXPECT_TRUE(result.statuses[0].ok());
+  EXPECT_FALSE(result.statuses[1].ok());
+  // Still in proximity, so the second leave sends the whole frame again.
+  EXPECT_TRUE(result.statuses[2].ok()) << result.statuses[2].message();
+  ASSERT_GT(result.events.size(), clean.events.size());
+  const std::vector retried(result.events.begin() + failing_sync - 1, result.events.end());
+  const auto f = frames(retried);
+  ASSERT_EQ(f.size(), 1u);
+  EXPECT_GE(find(f[0], EV_KEY, BTN_TOOL_PEN, 0), 0);
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(VirtualHidUinputDevicesTest, SequenceThatFillsThePipeFails) {
+  // More events than the pipe holds: the device reports the failed write instead of blocking the test.
+  std::vector<lvh::detail::test::LinuxPenStep> steps;
+  for (auto i = 0; i < 4000; ++i) {
+    steps.push_back(tool_step(lvh::PenToolType::pen, lvh::PointerTransition::update, 0.5F, static_cast<float>(i % 360)));
+  }
+  const auto result = lvh::detail::test::linux_uinput_pen_tablet_steps_pipe(steps);
+  EXPECT_FALSE(result.status.ok());
+}
+
+// Bugs caught: 0, False positives: 0
 TEST(VirtualHidUinputDevicesTest, PenToolChangeLeavesProximityFirst) {
   using enum lvh::PenToolType;
   const auto result = lvh::detail::test::linux_uinput_pen_tablet_steps_pipe({tool_step(pen), tool_step(eraser)});
@@ -382,3 +486,5 @@ TEST(VirtualHidUinputDevicesTest, PenToolChangeLeavesProximityFirst) {
   EXPECT_GE(find(f[2], EV_KEY, BTN_TOOL_RUBBER, 1), 0);
   EXPECT_FALSE(value(f[2], EV_KEY, BTN_TOOL_PEN));
 }
+
+#endif

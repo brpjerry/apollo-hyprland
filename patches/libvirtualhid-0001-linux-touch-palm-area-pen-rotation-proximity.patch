@@ -12,30 +12,36 @@ LizardByte/libvirtualhid dd8153df:
   instead of a completed tap; the slot is a finger again for the next
   contact.
 - Touch contacts carry their area (ABS_MT_TOUCH_MAJOR/MINOR, from
-  TouchContact's axes in viewport pixels).
-- PenToolState has a barrel rotation, sent as ABS_Z.
+  TouchContact's axes in viewport pixels). The ellipse is scaled as a
+  whole, so its axes and ABS_MT_ORIENTATION agree on a viewport whose
+  aspect ratio differs from the device's.
+- PenToolState has a rotation, sent as ABS_Z; it is upright until the
+  client sends one.
 - A pen that leaves or is cancelled leaves proximity (BTN_TOOL_* released,
-  tip lifted, held buttons released and pressed again when it returns).
-  A tool change takes the old tool out in its own frame first.
-- Test hooks that run a sequence of operations on a pipe-backed
-  touchscreen or pen tablet.
+  tip lifted, held buttons released and pressed again when it returns),
+  in a frame of its own. A tool change takes the old tool out first.
+- Test hooks that run a sequence of operations on a pipe-backed (or a
+  fake, failing) touchscreen or pen tablet.
 ---
- src/include/libvirtualhid/types.hpp                |   5 +
- src/platform/linux/uhid_backend.cpp                | 171 ++++++++++++++++++++-
- .../include/fixtures/linux_backend_test_hooks.hpp  |  47 ++++++
- tests/fixtures/linux_backend_test_hooks.cpp        |  40 +++++
- 4 files changed, 255 insertions(+), 8 deletions(-)
+ src/include/libvirtualhid/types.hpp                |   8 +
+ src/platform/linux/uhid_backend.cpp                | 202 ++++++++++++++++++++-
+ .../include/fixtures/linux_backend_test_hooks.hpp  |  71 ++++++++
+ tests/fixtures/linux_backend_test_hooks.cpp        |  58 ++++++
+ 4 files changed, 330 insertions(+), 9 deletions(-)
 
 diff --git a/src/include/libvirtualhid/types.hpp b/src/include/libvirtualhid/types.hpp
-index 3cc6601..25bd4d8 100644
+index 3cc6601..f24269b 100644
 --- a/src/include/libvirtualhid/types.hpp
 +++ b/src/include/libvirtualhid/types.hpp
-@@ -1073,6 +1073,11 @@ namespace lvh {
+@@ -1073,6 +1073,14 @@ namespace lvh {
       */
      float tilt_y = 0.0F;
  
 +    /**
-+     * @brief Barrel rotation in degrees clockwise in the inclusive range `[0.0, 360.0)`, or negative when unknown.
++     * @brief Rotation of the tool in degrees clockwise from vertical, in `[0.0, 360.0)`, or negative when unknown.
++     * @details Sent as ABS_Z, which libinput reports as the tool's rotation. Moonlight's pen rotation is the direction
++     *          the pen points in the screen plane (the angle that also turns its tilt into X and Y), so that is what a
++     *          drawing application receives as rotation.
 +     */
 +    float rotation = -1.0F;
 +
@@ -43,7 +49,7 @@ index 3cc6601..25bd4d8 100644
       * @brief Pointer transition represented by this tool state.
       */
 diff --git a/src/platform/linux/uhid_backend.cpp b/src/platform/linux/uhid_backend.cpp
-index 34d68e2..78d132b 100644
+index 34d68e2..f9b62a0 100644
 --- a/src/platform/linux/uhid_backend.cpp
 +++ b/src/platform/linux/uhid_backend.cpp
 @@ -93,6 +93,8 @@ namespace lvh::detail {
@@ -55,17 +61,22 @@ index 34d68e2..78d132b 100644
      constexpr std::int32_t mouse_scroll_units_per_detent = 120;
  #if defined(REL_WHEEL_HI_RES)
      constexpr std::optional<std::uint16_t> vertical_high_resolution_scroll_code = REL_WHEEL_HI_RES;
-@@ -872,6 +874,42 @@ namespace lvh::detail {
+@@ -872,6 +874,61 @@ namespace lvh::detail {
        return std::clamp(value, -90, 90);
      }
  
 +    /**
-+     * @brief Contact ellipse axes in touchscreen units.
++     * @brief Contact ellipse in touchscreen units.
++     * @details The device's X and Y scales differ unless the viewport is 16:9, so the ellipse is scaled as a whole:
++     *          its axes and their direction both come from the scaled ellipse.
 +     *
-+     * @param contact Contact whose axes are in viewport pixels.
-+     * @return Major and minor axes, both zero when the contact area is unknown.
++     * @param contact Contact whose axes are in viewport pixels and whose orientation is in degrees clockwise from
++     *                vertical.
++     * @param[in,out] orientation Major-axis direction from vertical in degrees (-90 to 90), changed to the direction
++     *                            of the scaled ellipse's major axis on the device.
++     * @return Major and minor axes, both zero (and the orientation left alone) when the contact area is unknown.
 +     */
-+    std::pair<int, int> touch_contact_area_units(const TouchContact &contact) {
++    std::pair<int, int> touch_contact_area_units(const TouchContact &contact, int &orientation) {
 +      if (!(contact.contact_major_axis > 0.0F) || contact.viewport.width <= 0 || contact.viewport.height <= 0) {
 +        return {0, 0};
 +      }
@@ -74,14 +85,28 @@ index 34d68e2..78d132b 100644
 +      const auto minor = contact.contact_minor_axis > 0.0F ? static_cast<double>(contact.contact_minor_axis) : major;
 +      const auto units_x = static_cast<double>(touch_axis_max_x) / contact.viewport.width;
 +      const auto units_y = static_cast<double>(touch_axis_max_y) / contact.viewport.height;
-+      // The major axis points `orientation` degrees clockwise from vertical; the minor axis is perpendicular to it.
-+      const auto theta = static_cast<double>(clamp_degrees(contact.orientation)) * std::numbers::pi / 180.0;
++      // With X right and Y down, the major axis points along (sin t, -cos t) and the minor axis along (cos t, sin t).
++      // The ellipse's shape matrix is major^2 * u u^T + minor^2 * v v^T; scaling X and Y scales its rows and columns.
++      const auto theta = static_cast<double>(orientation) * std::numbers::pi / 180.0;
++      const auto s = std::sin(theta);
++      const auto c = std::cos(theta);
++      const auto xx = units_x * units_x * (major * major * s * s + minor * minor * c * c);
++      const auto yy = units_y * units_y * (major * major * c * c + minor * minor * s * s);
++      const auto xy = units_x * units_y * (minor * minor - major * major) * s * c;
++      const auto gap = std::hypot(yy - xx, 2.0 * xy);
++      if (gap > 0.0) {
++        // The direction of the larger eigenvector, in degrees clockwise from vertical.
++        const auto degrees = static_cast<std::int32_t>(std::lround(std::atan2(-2.0 * xy, yy - xx) * 90.0 / std::numbers::pi));
++        // -90 and 90 are the same axis; report it one way.
++        orientation = degrees <= -90 ? 90 : clamp_degrees(degrees);
++      }
++      const auto long_axis = std::sqrt((xx + yy + gap) / 2.0);
++      // The area scales by units_x * units_y, so the axes' product does too.
++      const auto short_axis = major * minor * units_x * units_y / long_axis;
 +      const auto to_units = [](double value) {
-+        return std::clamp(static_cast<int>(std::lround(value)), 1, touch_contact_axis_max);
++        return static_cast<int>(std::lround(std::clamp(value, 1.0, static_cast<double>(touch_contact_axis_max))));
 +      };
-+      const auto major_units = to_units(major * std::hypot(std::sin(theta) * units_x, std::cos(theta) * units_y));
-+      const auto minor_units = to_units(minor * std::hypot(std::cos(theta) * units_x, std::sin(theta) * units_y));
-+      return {std::max(major_units, minor_units), std::min(major_units, minor_units)};
++      return {to_units(long_axis), to_units(short_axis)};
 +    }
 +
 +    /**
@@ -98,7 +123,7 @@ index 34d68e2..78d132b 100644
      int tablet_tilt_units(float degrees) {
        const auto radians = std::clamp(degrees, -90.0F, 90.0F) * static_cast<float>(std::numbers::pi) / 180.0F;
        return static_cast<int>(std::lround(radians * tablet_resolution));
-@@ -1325,6 +1363,18 @@ namespace lvh::detail {
+@@ -1325,6 +1382,18 @@ namespace lvh::detail {
        if (const auto status = configure_evdev_touch_axes(device); !status.ok()) {
          return status;
        }
@@ -117,18 +142,20 @@ index 34d68e2..78d132b 100644
        return enable_evdev_property(device, INPUT_PROP_DIRECT, "direct touch");
      }
  
-@@ -1388,6 +1438,10 @@ namespace lvh::detail {
+@@ -1388,6 +1457,12 @@ namespace lvh::detail {
        if (const auto status = enable_evdev_code(device, EV_ABS, ABS_TILT_Y, "pen tablet absolute axis", &tilt_y); !status.ok()) {
          return status;
        }
 +      auto rotation = make_absinfo(0, tablet_rotation_max);
++      // Upright until the client sends a rotation (a raw 0 would be a quarter turn).
++      rotation.value = tablet_rotation_units(0.0F);
 +      if (const auto status = enable_evdev_code(device, EV_ABS, ABS_Z, "pen tablet absolute axis", &rotation); !status.ok()) {
 +        return status;
 +      }
  
        if (const auto status = enable_evdev_property(device, INPUT_PROP_POINTER, "tablet pointer"); !status.ok()) {
          return status;
-@@ -1987,6 +2041,13 @@ namespace lvh::detail {
+@@ -1987,6 +2062,13 @@ namespace lvh::detail {
            return status;
          }
          if (new_slot_) {
@@ -142,12 +169,14 @@ index 34d68e2..78d132b 100644
            const auto tracking_id = next_tracking_id_;
            next_tracking_id_ = (next_tracking_id_ + 1U) % touch_tracking_id_count;
            if (const auto status = emit_event(EV_ABS, ABS_MT_TRACKING_ID, static_cast<std::int32_t>(tracking_id)); !status.ok()) {
-@@ -2028,10 +2089,19 @@ namespace lvh::detail {
-         if (const auto status = emit_event(EV_ABS, ABS_MT_ORIENTATION, clamp_degrees(contact.orientation)); !status.ok()) {
+@@ -2025,13 +2107,23 @@ namespace lvh::detail {
+         if (const auto status = emit_event(EV_ABS, ABS_MT_PRESSURE, pressure); !status.ok()) {
            return status;
          }
+-        if (const auto status = emit_event(EV_ABS, ABS_MT_ORIENTATION, clamp_degrees(contact.orientation)); !status.ok()) {
++        auto orientation = clamp_degrees(contact.orientation);
 +        if (!update_trackpad_buttons) {
-+          const auto [major, minor] = touch_contact_area_units(contact);
++          const auto [major, minor] = touch_contact_area_units(contact, orientation);
 +          if (const auto status = emit_event(EV_ABS, ABS_MT_TOUCH_MAJOR, major); !status.ok()) {
 +            return status;
 +          }
@@ -155,6 +184,9 @@ index 34d68e2..78d132b 100644
 +            return status;
 +          }
 +        }
++        if (const auto status = emit_event(EV_ABS, ABS_MT_ORIENTATION, orientation); !status.ok()) {
+           return status;
+         }
          return sync();
        }
  
@@ -163,7 +195,7 @@ index 34d68e2..78d132b 100644
          if (!is_open()) {
            return OperationStatus::failure(ErrorCode::device_closed, "uinput touch device is closed");
          }
-@@ -2043,7 +2113,15 @@ namespace lvh::detail {
+@@ -2043,7 +2135,15 @@ namespace lvh::detail {
          if (const auto status = select_slot(slot_it->second); !status.ok()) {
            return status;
          }
@@ -179,7 +211,7 @@ index 34d68e2..78d132b 100644
          if (const auto status = emit_event(EV_ABS, ABS_MT_TRACKING_ID, -1); !status.ok()) {
            return status;
          }
-@@ -2136,6 +2214,7 @@ namespace lvh::detail {
+@@ -2136,6 +2236,7 @@ namespace lvh::detail {
  
        std::string device_name_;
        std::map<std::int32_t, int> contacts_;
@@ -187,7 +219,7 @@ index 34d68e2..78d132b 100644
        int current_slot_ = -1;
        std::uint32_t next_tracking_id_ = 0;
        bool new_slot_ = false;
-@@ -2161,8 +2240,8 @@ namespace lvh::detail {
+@@ -2161,8 +2262,8 @@ namespace lvh::detail {
          return place_touch_contact(contact, false);
        }
  
@@ -198,7 +230,7 @@ index 34d68e2..78d132b 100644
        }
  
        OperationStatus close() override {
-@@ -2194,8 +2273,8 @@ namespace lvh::detail {
+@@ -2194,8 +2295,8 @@ namespace lvh::detail {
          return place_touch_contact(contact, true);
        }
  
@@ -209,7 +241,7 @@ index 34d68e2..78d132b 100644
        }
  
        OperationStatus button(bool pressed) override {
-@@ -2278,6 +2357,15 @@ namespace lvh::detail {
+@@ -2278,6 +2379,12 @@ namespace lvh::detail {
          if (const auto status = map_output(state.viewport, true); !status.ok()) {
            return status;
          }
@@ -217,15 +249,12 @@ index 34d68e2..78d132b 100644
 +          if (!in_proximity_) {
 +            return OperationStatus::success();
 +          }
-+          if (const auto status = leave_proximity(); !status.ok()) {
-+            return status;
-+          }
-+          return sync();
++          return leave_proximity();
 +        }
          if (const auto status = update_pen_tool(state.tool); !status.ok()) {
            return status;
          }
-@@ -2293,6 +2381,9 @@ namespace lvh::detail {
+@@ -2293,6 +2400,9 @@ namespace lvh::detail {
          if (const auto status = emit_pen_tilt(state); !status.ok()) {
            return status;
          }
@@ -235,7 +264,7 @@ index 34d68e2..78d132b 100644
          return sync();
        }
  
-@@ -2300,6 +2391,11 @@ namespace lvh::detail {
+@@ -2300,6 +2410,11 @@ namespace lvh::detail {
          if (!is_open()) {
            return OperationStatus::failure(ErrorCode::device_closed, "uinput pen tablet is closed");
          }
@@ -247,7 +276,7 @@ index 34d68e2..78d132b 100644
          if (const auto status = emit_event(EV_KEY, static_cast<std::uint16_t>(pen_button_to_linux(button)), pressed ? 1 : 0); !status.ok()) {
            return status;
          }
-@@ -2323,20 +2419,77 @@ namespace lvh::detail {
+@@ -2323,17 +2438,83 @@ namespace lvh::detail {
          return emit_event(EV_KEY, static_cast<std::uint16_t>(tool_code), value);
        }
  
@@ -263,9 +292,6 @@ index 34d68e2..78d132b 100644
 +          if (const auto status = leave_proximity(); !status.ok()) {
 +            return status;
 +          }
-+          if (const auto status = sync(); !status.ok()) {
-+            return status;
-+          }
 +        }
          if (const auto status = emit_pen_tool(tool, 1); !status.ok()) {
            return status;
@@ -278,7 +304,7 @@ index 34d68e2..78d132b 100644
 +      /**
 +       * @brief Lift the tip and take the tool out of proximity, releasing its buttons on the device.
 +       *
-+       * @return Emission status; the caller syncs.
++       * @return Status of the whole proximity-out frame; the tool stays in proximity unless the frame was sent.
 +       */
 +      OperationStatus leave_proximity() {
 +        if (const auto status = emit_event(EV_KEY, BTN_TOUCH, 0); !status.ok()) {
@@ -295,6 +321,9 @@ index 34d68e2..78d132b 100644
            return status;
          }
 -        last_tool_ = tool;
++        if (const auto status = sync(); !status.ok()) {
++          return status;
++        }
 +        in_proximity_ = false;
 +        return OperationStatus::success();
 +      }
@@ -315,30 +344,37 @@ index 34d68e2..78d132b 100644
 +            return status;
 +          }
 +        }
++        return OperationStatus::success();
++      }
++
++      OperationStatus emit_pen_rotation(float rotation) {
++        if (rotation < 0.0F) {
++          if (rotation_sent_) {
++            // Unknown: keep the last rotation.
++            return OperationStatus::success();
++          }
++          // Upright until the client sends one, also where uinput did not take the axis's initial value.
++          rotation = 0.0F;
++        }
++        if (const auto status = emit_event(EV_ABS, ABS_Z, tablet_rotation_units(rotation)); !status.ok()) {
++          return status;
++        }
++        rotation_sent_ = true;
          return OperationStatus::success();
        }
  
-+      OperationStatus emit_pen_rotation(float rotation) {
-+        if (rotation < 0.0F) {
-+          return OperationStatus::success();
-+        }
-+        return emit_event(EV_ABS, ABS_Z, tablet_rotation_units(rotation));
-+      }
-+
-       OperationStatus emit_pen_position(const PenToolState &state) {
-         if (const auto status = emit_event(EV_ABS, ABS_X, scale_normalized_axis(state.x, touch_axis_max_x)); !status.ok()) {
-           return status;
-@@ -2379,6 +2532,8 @@ namespace lvh::detail {
+@@ -2379,6 +2560,9 @@ namespace lvh::detail {
  
        std::string device_name_;
        PenToolType last_tool_ = PenToolType::unchanged;
 +      bool in_proximity_ = false;
++      bool rotation_sent_ = false;  ///< Whether ABS_Z has been written.
 +      std::array<bool, 3> held_buttons_ {};  ///< Indexed by PenButton.
      };
  
  #if defined(LIBVIRTUALHID_HAVE_XTEST)
 diff --git a/tests/fixtures/include/fixtures/linux_backend_test_hooks.hpp b/tests/fixtures/include/fixtures/linux_backend_test_hooks.hpp
-index 6f1ad16..c741107 100644
+index 6f1ad16..726c218 100644
 --- a/tests/fixtures/include/fixtures/linux_backend_test_hooks.hpp
 +++ b/tests/fixtures/include/fixtures/linux_backend_test_hooks.hpp
 @@ -10,6 +10,7 @@
@@ -349,7 +385,7 @@ index 6f1ad16..c741107 100644
  #include <vector>
  
  // local includes
-@@ -488,6 +489,36 @@ namespace lvh::detail::test {
+@@ -488,6 +489,51 @@ namespace lvh::detail::test {
      OperationStatus pen_tablet_close_status;
    };
  
@@ -383,10 +419,25 @@ index 6f1ad16..c741107 100644
 +    std::optional<std::pair<PenButton, bool>> button;
 +  };
 +
++  /**
++   * @brief Result of pen tablet operations that each report their own status.
++   */
++  struct LinuxPenStepsResult {
++    /**
++     * @brief Status of each operation, in order.
++     */
++    std::vector<OperationStatus> statuses;
++
++    /**
++     * @brief Events written successfully.
++     */
++    std::vector<LinuxInputEventRecord> events;
++  };
++
    /**
     * @brief Event code recorded from a fake libevdev device definition.
     */
-@@ -1048,6 +1079,22 @@ namespace lvh::detail::test {
+@@ -1048,6 +1094,31 @@ namespace lvh::detail::test {
     */
    LinuxInputSubmissionResult linux_uinput_pen_tablet_transition_pipe();
  
@@ -406,20 +457,30 @@ index 6f1ad16..c741107 100644
 +   */
 +  LinuxInputSubmissionResult linux_uinput_pen_tablet_steps_pipe(const std::vector<LinuxPenStep> &steps);
 +
++  /**
++   * @brief Run pen tablet operations on a fake device whose writes can fail.
++   *
++   * @param steps Operations in order; each runs even when an earlier one failed.
++   * @param fail_write_call One-based number of the event write that fails with EIO, or -1 for none.
++   * @return Each operation's status and the events written.
++   */
++  LinuxPenStepsResult linux_uinput_pen_tablet_steps_fake(const std::vector<LinuxPenStep> &steps, int fail_write_call);
++
    /**
     * @brief Submit pen tablet events after close.
     *
 diff --git a/tests/fixtures/linux_backend_test_hooks.cpp b/tests/fixtures/linux_backend_test_hooks.cpp
-index ee5fe61..a6fd028 100644
+index ee5fe61..4f3d924 100644
 --- a/tests/fixtures/linux_backend_test_hooks.cpp
 +++ b/tests/fixtures/linux_backend_test_hooks.cpp
-@@ -1676,6 +1676,46 @@ namespace lvh::detail::test {
+@@ -1676,6 +1676,64 @@ namespace lvh::detail::test {
      return {std::move(status), std::move(records)};
    }
  
 +  LinuxInputSubmissionResult linux_uinput_touchscreen_steps_pipe(const std::vector<LinuxTouchStep> &steps) {
 +    std::array<int, 2> descriptors {-1, -1};
-+    if (::pipe(descriptors.data()) != 0) {
++    // Nonblocking, so a sequence that fills the pipe fails instead of blocking before anything reads it.
++    if (::pipe2(descriptors.data(), O_NONBLOCK | O_CLOEXEC) != 0) {
 +      return {system_error_status(ErrorCode::backend_failure, "failed to create pipe", errno), {}};
 +    }
 +
@@ -439,7 +500,8 @@ index ee5fe61..a6fd028 100644
 +
 +  LinuxInputSubmissionResult linux_uinput_pen_tablet_steps_pipe(const std::vector<LinuxPenStep> &steps) {
 +    std::array<int, 2> descriptors {-1, -1};
-+    if (::pipe(descriptors.data()) != 0) {
++    // Nonblocking, so a sequence that fills the pipe fails instead of blocking before anything reads it.
++    if (::pipe2(descriptors.data(), O_NONBLOCK | O_CLOEXEC) != 0) {
 +      return {system_error_status(ErrorCode::backend_failure, "failed to create pipe", errno), {}};
 +    }
 +
@@ -455,6 +517,22 @@ index ee5fe61..a6fd028 100644
 +    auto records = read_input_events_until_eof(descriptors[0]);
 +    static_cast<void>(::close(descriptors[0]));
 +    return {std::move(status), std::move(records)};
++  }
++
++  LinuxPenStepsResult linux_uinput_pen_tablet_steps_fake(const std::vector<LinuxPenStep> &steps, int fail_write_call) {
++    LinuxTestSyscalls syscalls;
++    syscalls.override_write = true;
++    syscalls.capture_input_events = true;
++    syscalls.fail_write_call = fail_write_call;
++    ScopedLinuxTestSyscalls scoped {syscalls};
++    UinputPenTablet pen_tablet {open_test_fd()};
++    LinuxPenStepsResult result;
++    for (const auto &step : steps) {
++      result.statuses.push_back(step.button ? pen_tablet.button(step.button->first, step.button->second) : pen_tablet.place_tool(step.state));
++    }
++    static_cast<void>(pen_tablet.close());
++    result.events = std::move(syscalls.written_input_events);
++    return result;
 +  }
 +
    OperationStatus linux_uinput_pen_tablet_closed_status() {
