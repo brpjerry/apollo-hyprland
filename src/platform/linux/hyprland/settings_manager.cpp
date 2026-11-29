@@ -1088,12 +1088,17 @@ namespace hyprland::dd {
     // virtual display's own workspace, see vdisplay_t::activate()) and gets focus back. Without a workspace list it
     // is not known whether that workspace is gone, so it is shown anyway; if that fails the apply is retried rather
     // than reported done on the wrong workspace.
+    // An apply after one that could not be fully reverted starts from a layout the stream left behind: the
+    // workspace to keep is the one saved before the first apply.
+    std::string wanted_workspace = target_before ? target_before->active_workspace : std::string {};
+    if (const auto *saved = state.find(plan.target); revert_incomplete_ && saved && !saved->active_workspace.empty()) {
+      wanted_workspace = saved->active_workspace;
+    }
     if (auto after = compositor_->layout()) {
       const auto *target_after = after->find(plan.target);
-      if (target_before && target_after && target_after->enabled && !target_before->active_workspace.empty() && target_after->active_workspace != target_before->active_workspace && (!after->workspaces_listed || after->find_workspace(target_before->active_workspace))) {
-        if (!compositor_->show_workspace(plan.target, target_before->active_workspace)) {
-          BOOST_LOG(error) << "Hyprland display device: cannot show workspace "sv << target_before->active_workspace << " on "sv << plan.target
-                           << " again; reverting"sv;
+      if (target_before && target_after && target_after->enabled && !wanted_workspace.empty() && target_after->active_workspace != wanted_workspace && (!after->workspaces_listed || after->find_workspace(wanted_workspace))) {
+        if (!compositor_->show_workspace(plan.target, wanted_workspace)) {
+          BOOST_LOG(error) << "Hyprland display device: cannot show workspace "sv << wanted_workspace << " on "sv << plan.target << " again; reverting"sv;
           std::ignore = revert(false);
           return ApplyResult::ApiTemporarilyUnavailable;
         }
@@ -1103,11 +1108,18 @@ namespace hyprland::dd {
       }
     }
 
+    revert_incomplete_ = false;
     BOOST_LOG(info) << "Hyprland display device: settings applied to "sv << plan.target;
     return ApplyResult::Ok;
   }
 
   RevertResult settings_manager_t::revert(bool log_nothing_to_do) {
+    const auto result = revert_steps(log_nothing_to_do);
+    revert_incomplete_ = result != RevertResult::Ok && state_.has_value();
+    return result;
+  }
+
+  RevertResult settings_manager_t::revert_steps(bool log_nothing_to_do) {
     if (!state_) {
       if (log_nothing_to_do) {
         BOOST_LOG(debug) << "Hyprland display device: nothing to revert"sv;
