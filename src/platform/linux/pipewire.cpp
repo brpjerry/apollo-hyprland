@@ -1496,7 +1496,10 @@ namespace pipewire {
 
       auto egl_display = egl::make_display(wl_display.get());
       if (!egl_display) {
-        return -1;
+        // make_display() only accepts displays that can import dma-bufs; memory buffers need none of that.
+        BOOST_LOG(info) << "[pipewire] DMA-BUF unavailable, using memory buffers"sv;
+        n_dmabuf_infos = 0;
+        return 0;
       }
 
       // Detect if this is a pure NVIDIA system (not hybrid Intel+NVIDIA)
@@ -1540,7 +1543,7 @@ namespace pipewire {
     platf::mem_type_e mem_type;
     wl::display_t wl_display;
     std::array<struct dmabuf_format_info_t, MAX_DMABUF_FORMATS> dmabuf_infos;
-    int n_dmabuf_infos;
+    int n_dmabuf_infos {};
     bool display_is_nvidia = false;  // Track if display GPU is NVIDIA
     std::chrono::nanoseconds delay;
     std::optional<std::uint64_t> last_pts {};

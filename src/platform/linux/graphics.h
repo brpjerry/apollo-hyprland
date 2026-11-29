@@ -393,11 +393,10 @@ namespace gbm {
 namespace egl {
   /**
    * @brief The EGL functions dma-buf import uses, resolved once for the process and never changed afterwards.
-   * @details glad only loads these when it loads for a display (gladLoaderLoadEGL(display)), which rewrites all of its
-   *          process-wide pointers while other threads may be calling through them, and lets one display's version
-   *          decide what the next one gets. eglGetProcAddress() returns the same entry points for every display
-   *          (EGL 1.5 and client-extension functions don't depend on it), so they are resolved here instead; glad's
-   *          table is only ever loaded once, without a display, at startup (platf::init()).
+   * @details eglGetProcAddress() resolves these once; they don't depend on the display (EGL 1.5 and client-extension
+   *          entry points). make_display() checks each display's EGL version and extensions before it is used. glad's
+   *          own table is loaded separately: without a display at startup (platf::init()), then once more, under a lock,
+   *          for the first accepted display (see egl_table_loader_t).
    */
   struct dmabuf_functions_t {
     PFNEGLCREATEIMAGEPROC create_image = nullptr;  ///< eglCreateImage() (EGL 1.5).
