@@ -624,7 +624,9 @@ Open them only on the network you stream over. Replace `home` with that network'
 `firewall-cmd --get-active-zones`, or `enp3s0` with its network interface. A firewalld service applies to everything
 the zone admits: its interfaces, any source addresses bound to it, and for the default zone every interface not
 assigned elsewhere. The safest setup is a dedicated, non-default zone that holds only the streaming interface; check
-what it will admit after the reload with `firewall-cmd --permanent --zone=home --list-all`.
+what it will admit after the reload with `firewall-cmd --permanent --zone=home --list-all`. NetworkManager can also
+put a connection into a zone when it comes up (a VPN, say), so check `nmcli -f NAME,connection.zone connection show`
+too.
 
 ```bash
 # firewalld (the service includes mDNS)
