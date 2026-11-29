@@ -27,10 +27,8 @@ set(_regenerate "Regenerate it with git format-patch or git diff, without rename
 
 # Files the patches touch, read by git apply: it parses the patch hunk by hunk, so text inside a hunk is never taken
 # for a file header; it names a file a patch deletes by its old path, and with core.quotePath=false it gives UTF-8 names
-# as they are. The builder's git configuration (whitespace rules, quoting) must not change the answer, so only the
-# repository's own configuration is read, and whitespace is never checked.
-set(ENV{GIT_CONFIG_NOSYSTEM} 1)
-set(ENV{GIT_CONFIG_GLOBAL} /dev/null)
+# as they are. Its quoting and whitespace settings are given on the command line, so the builder's git configuration
+# cannot change the answer or refuse the patch; the rest of it (safe.directory, for one) still applies.
 find_program(GIT_EXECUTABLE git)
 set(_files "")
 # git apply in a subdirectory of a repository leaves out files outside that subdirectory, so it must not look above
@@ -38,15 +36,19 @@ set(_files "")
 file(REAL_PATH "${CMAKE_CURRENT_SOURCE_DIR}" _source_dir)
 get_filename_component(_source_parent "${_source_dir}" DIRECTORY)
 foreach(_patch IN LISTS _patches)
-    # A line that starts with "diff --git " can only be a header (hunk lines start with a space, + or -).
-    file(STRINGS "${_patch}" _git_headers ENCODING UTF-8 REGEX "^diff --git ")
+    # git's file headers: a "diff --git" line followed by git's metadata. A lone such line (e.g. quoted in a commit
+    # message) is not one, and hunk lines start with a space, + or -.
+    file(READ "${_patch}" _text)
+    string(REGEX MATCHALL "(^|\n)diff --git [^\n]*\n(index |old mode |new mode |new file mode |deleted file mode |similarity index |dissimilarity index |rename from |copy from |--- )"
+            _git_headers "${_text}")
     list(LENGTH _git_headers _git_header_count)
     if(_git_header_count EQUAL 0)
         message(FATAL_ERROR "${_patch} is not in git's diff format. ${_regenerate}")
     endif()
     if(GIT_EXECUTABLE)
         execute_process(COMMAND "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${_source_parent}"
-                    "${GIT_EXECUTABLE}" -c core.quotePath=false apply --whitespace=nowarn --numstat --summary "${_patch}"
+                    "${GIT_EXECUTABLE}" -c core.quotePath=false -c apply.whitespace=nowarn -c core.whitespace=
+                    apply --whitespace=nowarn --numstat --summary "${_patch}"
                 WORKING_DIRECTORY "${_source_dir}"
                 OUTPUT_VARIABLE _numstat ERROR_VARIABLE _error RESULT_VARIABLE _result)
         if(NOT _result EQUAL 0)
@@ -83,23 +85,28 @@ foreach(_patch IN LISTS _patches)
         if(NOT _records EQUAL _git_header_count)
             message(FATAL_ERROR "${_patch} mixes plain unified diffs with git's format. ${_regenerate}")
         endif()
-    else()
-        # Without git (only a tree that is not a git checkout gets here): both sides of the file headers, for the
-        # reverse check below. Only edits and additions: a deletion the scratch tree missed would look applied.
-        file(STRINGS "${_patch}" _unsupported ENCODING UTF-8
-                REGEX "^(deleted file mode|rename (from|to) |copy (from|to) |old mode |new mode |--- \"|\\+\\+\\+ \")")
-        if(_unsupported)
-            message(FATAL_ERROR "${_patch} deletes, renames or copies a file, changes a mode, or has a quoted file "
-                    "name; that needs git, which was not found.")
+        # Reversed, git names each file by its old path. A header naming two files (a rename without its metadata) is
+        # patched under one name and would be read under the other.
+        execute_process(COMMAND "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${_source_parent}"
+                    "${GIT_EXECUTABLE}" -c core.quotePath=false -c apply.whitespace=nowarn -c core.whitespace=
+                    apply --whitespace=nowarn --reverse --numstat "${_patch}"
+                WORKING_DIRECTORY "${_source_dir}"
+                OUTPUT_VARIABLE _reverse ERROR_VARIABLE _error RESULT_VARIABLE _result)
+        string(REGEX REPLACE "[-0-9]+\t[-0-9]+\t" "" _reverse "${_reverse}")
+        string(REGEX REPLACE "[-0-9]+\t[-0-9]+\t" "" _forward "${_numstat}")
+        string(REGEX REPLACE "\n [^\n]*" "" _forward "${_forward}")
+        string(REPLACE "\n" ";" _reverse "${_reverse}")
+        string(REPLACE "\n" ";" _forward "${_forward}")
+        list(REMOVE_ITEM _reverse "")
+        list(REMOVE_ITEM _forward "")
+        list(SORT _reverse)
+        list(SORT _forward)
+        if(NOT _result EQUAL 0 OR NOT _forward STREQUAL _reverse)
+            message(FATAL_ERROR "${_patch} has a file header that names two different files (${_reverse} becomes "
+                    "${_forward}). ${_regenerate}")
         endif()
-        file(STRINGS "${_patch}" _targets ENCODING UTF-8 REGEX "^(--- a/|\\+\\+\\+ b/)")
-        foreach(_target IN LISTS _targets)
-            if(_target MATCHES "[];[]")
-                message(FATAL_ERROR "Unsupported file name (a semicolon or square bracket) in ${_patch}: ${_target}")
-            endif()
-            string(REGEX REPLACE "^(--- a/|\\+\\+\\+ b/)([^\t]*).*$" "\\2" _target "${_target}")
-            list(APPEND _files "${_target}")
-        endforeach()
+    else()
+        message(FATAL_ERROR "Applying ${_patch} needs git, which was not found.")
     endif()
 endforeach()
 list(REMOVE_DUPLICATES _files)
