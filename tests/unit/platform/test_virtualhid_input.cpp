@@ -967,6 +967,7 @@ TEST_F(VirtualHidDeviceTest, RetargetsRelativeMouseWhenStreamedViewportChanges) 
   EXPECT_EQ(mouse_event.y, 9);
 }
 
+// Bugs caught: 0, False positives: 1
 TEST_F(VirtualHidDeviceTest, TranslatesTouchscreenLifecycleAndGeometry) {
   const platf::touch_port_t viewport {10, 20, 800, 600, 400, 300, 0, 0, "DP-1"};
   platf::touch_input_t touch {LI_TOUCH_EVENT_DOWN, 100, 7, -0.1F, 1.1F, 1.2F, 15.0F, 10.0F};
@@ -976,7 +977,7 @@ TEST_F(VirtualHidDeviceTest, TranslatesTouchscreenLifecycleAndGeometry) {
   EXPECT_FLOAT_EQ(contact.x, 0.0F);
   EXPECT_FLOAT_EQ(contact.y, 1.0F);
   EXPECT_FLOAT_EQ(contact.pressure, 1.0F);
-  EXPECT_EQ(contact.orientation, 80);
+  EXPECT_EQ(contact.orientation, -80);  // 100 degrees is the axis at -80, not its mirror image at 80
   EXPECT_TRUE(contact.touching);
   EXPECT_EQ(contact.viewport.offset_x, 10);
   EXPECT_EQ(contact.viewport.output_name, "DP-1");
@@ -1034,6 +1035,34 @@ TEST_F(VirtualHidDeviceTest, TranslatesTouchscreenLifecycleAndGeometry) {
   platf::virtualhid::touch_update(*client(), viewport, touch);
   client()->touch.reset();
   platf::virtualhid::touch_update(*client(), viewport, touch);
+}
+
+// Bugs caught: 0, False positives: 0
+TEST_F(VirtualHidDeviceTest, TouchOrientationFoldsTheAxis) {
+  const platf::touch_port_t viewport {0, 0, 800, 600, 800, 600};
+  const std::array<std::pair<std::uint16_t, std::int32_t>, 6> cases {{{0, 0}, {45, 45}, {90, 90}, {135, -45}, {180, 0}, {315, -45}}};
+  for (const auto &[rotation, orientation] : cases) {
+    platf::touch_input_t touch {LI_TOUCH_EVENT_DOWN, rotation, 1, 0.5F, 0.5F, 0.5F, 0.0F, 0.0F};
+    platf::virtualhid::touch_update(*client(), viewport, touch);
+    EXPECT_EQ(client()->touch->last_submitted_contact().orientation, orientation) << rotation;
+  }
+}
+
+// Bugs caught: 0, False positives: 0
+TEST_F(VirtualHidDeviceTest, ContactTheDeviceCouldNotCancelStaysActive) {
+  const platf::touch_port_t viewport {0, 0, 800, 600, 800, 600};
+  platf::touch_input_t touch {LI_TOUCH_EVENT_DOWN, LI_ROT_UNKNOWN, 7, 0.5F, 0.5F, 0.5F, 0.0F, 0.0F};
+  platf::virtualhid::touch_update(*client(), viewport, touch);
+  ASSERT_TRUE(client()->active_touches.contains(7));
+
+  // The device fails the cancels: the contact is still down there, so a later cancel must still try it.
+  ASSERT_TRUE(client()->touch->close().ok());
+  touch.eventType = LI_TOUCH_EVENT_CANCEL;
+  platf::virtualhid::touch_update(*client(), viewport, touch);
+  EXPECT_TRUE(client()->active_touches.contains(7));
+  touch.eventType = LI_TOUCH_EVENT_CANCEL_ALL;
+  platf::virtualhid::touch_update(*client(), viewport, touch);
+  EXPECT_TRUE(client()->active_touches.contains(7));
 }
 
 TEST_F(VirtualHidDeviceTest, TranslatesPenButtonsToolsAndTransitions) {

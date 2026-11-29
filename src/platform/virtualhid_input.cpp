@@ -360,17 +360,9 @@ namespace platf::virtualhid {
         return 0;
       }
 
-      auto adjusted = static_cast<int>(rotation);
-      if (adjusted > 90 && adjusted < 270) {
-        adjusted = 180 - adjusted;
-      }
-      if (adjusted > 90) {
-        adjusted -= 360;
-      } else if (adjusted < -90) {
-        adjusted += 360;
-      }
-
-      return adjusted;
+      // An ellipse looks the same turned by half a turn: fold its axis into (-90, 90].
+      const auto axis = static_cast<int>(rotation % 180);
+      return axis > 90 ? axis - 180 : axis;
     }
 
     lvh::PointerViewport pointer_viewport(const touch_port_t &touch_port) {
@@ -521,10 +513,12 @@ namespace platf::virtualhid {
         return;
       }
 
-      for (const auto id : context.active_touches) {
-        log_failure("cancel libvirtualhid touch contact"sv, context.touch->cancel_contact(id));
-      }
-      context.active_touches.clear();
+      // A contact the device could not cancel is still down there: keep it, so a later cancel can lift it.
+      std::erase_if(context.active_touches, [&context](const auto id) {
+        const auto status = context.touch->cancel_contact(id);
+        log_failure("cancel libvirtualhid touch contact"sv, status);
+        return status.ok();
+      });
     }
 
   }  // namespace
@@ -990,9 +984,15 @@ namespace platf::virtualhid {
         context.active_touches.erase(static_cast<std::int32_t>(touch.pointerId));
         return;
       case LI_TOUCH_EVENT_CANCEL:
-        log_failure("cancel libvirtualhid touch contact"sv, context.touch->cancel_contact(static_cast<std::int32_t>(touch.pointerId)));
-        context.active_touches.erase(static_cast<std::int32_t>(touch.pointerId));
-        return;
+        {
+          const auto id = static_cast<std::int32_t>(touch.pointerId);
+          const auto status = context.touch->cancel_contact(id);
+          log_failure("cancel libvirtualhid touch contact"sv, status);
+          if (status.ok()) {
+            context.active_touches.erase(id);
+          }
+          return;
+        }
       case LI_TOUCH_EVENT_HOVER_LEAVE:
         log_failure("leave libvirtualhid touch contact"sv, context.touch->leave_contact(static_cast<std::int32_t>(touch.pointerId)));
         context.active_touches.erase(static_cast<std::int32_t>(touch.pointerId));
