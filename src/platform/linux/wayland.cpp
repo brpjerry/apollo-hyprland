@@ -739,8 +739,17 @@ namespace wl {
   // SHM creation helper
   void dmabuf_t::create_and_copy_shm(zwlr_screencopy_frame_v1 *frame) {
     auto needed = shm_buffer_size(shm_info.format, shm_info.width, shm_info.height, shm_info.stride);
-
-    if (!needed || !init_shm(*needed)) {
+    if (!needed) {
+      // A format this capture can't convert (e.g. RGB565), or a size no wl_shm pool can hold: a reopened display
+      // would be offered the same, so stop instead of reinitializing over and over.
+      BOOST_LOG(error) << "[wayland] Unusable SHM buffer: format 0x"sv << std::hex << shm_info.format << std::dec << ", "sv
+                       << shm_info.width << 'x' << shm_info.height << " stride "sv << shm_info.stride;
+      zwlr_screencopy_frame_v1_destroy(frame);
+      status = FAILED;
+      return;
+    }
+    if (!init_shm(*needed)) {
+      // Creating or mapping the memory failed; that can work again later.
       zwlr_screencopy_frame_v1_destroy(frame);
       status = REINIT;
       return;

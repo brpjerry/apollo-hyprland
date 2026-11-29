@@ -245,7 +245,7 @@ namespace {
       const auto version = wl_resource_get_version(resource);
       self.frame_resource = wl_resource_create(wl_resource_get_client(resource), &zwlr_screencopy_frame_v1_interface, version, args[0].n);
       wl_resource_set_dispatcher(self.frame_resource, dispatch_frame, nullptr, &self, nullptr);
-      wl_resource_post_event(self.frame_resource, 0, WL_SHM_FORMAT_XRGB8888, self.width, self.height, self.stride);
+      wl_resource_post_event(self.frame_resource, 0, self.shm_format, self.width, self.height, self.stride);
       // linux_dmabuf and buffer_done exist since version 3.
       if (self.advertise_dmabuf && version >= 3) {
         wl_resource_post_event(self.frame_resource, 5, DRM_FORMAT_XRGB8888, self.width, self.height);
@@ -343,6 +343,7 @@ namespace {
     std::uint32_t height {2};  ///< Advertised frame height.
     std::uint32_t stride {12};  ///< Advertised padded row size.
     bool hold_buffer_done {false};  ///< Defer the allocation decision for the rejection test.
+    std::uint32_t shm_format {WL_SHM_FORMAT_XRGB8888};  ///< SHM format the compositor offers.
     bool advertise_dmabuf {false};  ///< Attempt real GBM initialization before falling back.
     bool accept_dmabuf {false};  ///< Accept buffer construction but reject the later copy.
     bool blend_cursor {false};  ///< Cursor option of the most recently requested capture.
@@ -487,6 +488,16 @@ TEST_F(WaylandShmProtocolTest, LateDmabufCopyFailureWithoutShmReinitializes) {
   EXPECT_EQ(copies, 1);
   EXPECT_EQ(destroyed_frames, 1);
   EXPECT_EQ(capture->status, wl::dmabuf_t::REINIT);
+}
+
+// Bugs caught: 0, False positives: 0
+TEST_F(WaylandShmProtocolTest, AnUnusableShmFormatFailsInsteadOfReinitializing) {
+  // Only RGB565 offered: capture can't convert it, and a reopened display would be offered the same.
+  shm_format = WL_SHM_FORMAT_RGB565;
+  start();
+  EXPECT_EQ(copies, 0);
+  EXPECT_EQ(destroyed_frames, 1);
+  EXPECT_EQ(capture->status, wl::dmabuf_t::FAILED);
 }
 
 // Bugs caught: 0, False positives: 0
