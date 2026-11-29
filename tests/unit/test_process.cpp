@@ -277,6 +277,51 @@ TEST(ProcessTest, WorkingDirectoryUsesTheWordsTheCommandRuns) {
   EXPECT_FALSE(proc::find_working_directory(R"(sh -c "echo \$HOME")", env).empty());
   EXPECT_TRUE(proc::find_working_directory("'unbalanced", env).empty());
 }
+
+// Bugs caught: 0, False positives: 0
+TEST(ProcessTest, LaunchRunsTheProgramItInferredTheDirectoryFrom) {
+  // The program is found through the relative PATH entry `bin` from Apollo's directory; an installed copy of the same
+  // name sits in a later entry. Looking it up again from the inferred directory (bin/bin) would run that copy.
+  auto dir_template = (fs::temp_directory_path() / "sunshine-launch-XXXXXX").string();  // NOSONAR(cpp:S5443): mkdtemp creates a private unique directory.
+  ASSERT_NE(mkdtemp(dir_template.data()), nullptr);
+  const fs::path root {dir_template};
+  const auto original_dir = fs::current_path();
+  const auto cleanup = util::fail_guard([&]() {
+    fs::current_path(original_dir);
+    std::error_code ec;
+    fs::remove_all(root, ec);
+  });
+  const auto write_program = [](const fs::path &path, int exit_code) {
+    fs::create_directories(path.parent_path());
+    std::ofstream(path) << "#!/bin/sh\nexit " << exit_code << "\n";
+    fs::permissions(path, fs::perms::owner_all);
+  };
+  write_program(root / "bin" / "start-game", 7);
+  write_program(root / "installed" / "start-game", 8);
+  fs::current_path(root);
+
+  boost::process::v1::environment env;
+  env["PATH"] = "bin:" + (root / "installed").string();
+  const auto launch = proc::resolve_launch("start-game --fullscreen", "", env);
+  EXPECT_EQ(launch.working_dir, boost::filesystem::path((root / "bin").string()));
+  EXPECT_EQ(launch.command, (root / "bin" / "start-game").string() + " --fullscreen");
+
+  boost::filesystem::path working_dir = launch.working_dir;
+  std::error_code ec;
+  auto child = platf::run_command(false, true, launch.command, working_dir, env, nullptr, ec, nullptr);
+  ASSERT_FALSE(ec) << ec.message();
+  child.wait();
+  EXPECT_EQ(child.exit_code(), 7);
+
+  // With a configured directory, relative entries start there; URLs are left alone.
+  fs::create_directories(root / "game");
+  write_program(root / "game" / "bin" / "start-game", 9);
+  EXPECT_EQ(proc::resolve_launch("start-game", "game", env).command, (root / "game" / "bin" / "start-game").string());
+  EXPECT_EQ(proc::resolve_launch("start-game", "game", env).working_dir, boost::filesystem::path("game"));
+  EXPECT_EQ(proc::resolve_launch("./bin/start-game", "", env).command, (root / "bin" / "start-game").string());
+  EXPECT_EQ(proc::resolve_launch("steam://rungameid/1", "", env).command, "steam://rungameid/1");
+  EXPECT_TRUE(proc::resolve_launch("steam://rungameid/1", "", env).working_dir.empty());
+}
 #endif
 
 TEST(ProcessTest, PrepareCommand) {

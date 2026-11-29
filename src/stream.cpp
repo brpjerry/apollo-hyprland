@@ -679,7 +679,8 @@ namespace stream {
   /**
    * @brief Start a client's do or undo commands, without waiting for them.
    *
-   * Each runs with the app's environment (proc::proc.get_env()) in the directory of its program.
+   * Each runs with the app's environment (proc::proc.get_env()) in the directory of its program, which is looked up
+   * once (proc::resolve_launch()).
    *
    * @param cmd_list The commands, in order.
    * @param kind "do" or "undo", for the log.
@@ -688,9 +689,10 @@ namespace stream {
     for (const auto &cmd : cmd_list) {
       std::error_code ec;
       auto env = proc::proc.get_env();
-      boost::filesystem::path working_dir = proc::find_working_directory(cmd.cmd, env);
+      const auto launch = proc::resolve_launch(cmd.cmd, {}, env);
+      boost::filesystem::path working_dir = launch.working_dir;
       BOOST_LOG(info) << "Spawning client "sv << kind << " command ["sv << cmd.cmd << "] in ["sv << working_dir << ']';
-      auto child = platf::run_command(cmd.elevated, true, cmd.cmd, working_dir, env, nullptr, ec, nullptr);
+      auto child = platf::run_command(cmd.elevated, true, launch.command, working_dir, env, nullptr, ec, nullptr);
       if (ec) {
         BOOST_LOG(warning) << "Couldn't spawn ["sv << cmd.cmd << "]: System: "sv << ec.message();
       } else {
@@ -1366,8 +1368,9 @@ namespace stream {
         auto exec_thread = std::thread([&cmd]{
           std::error_code ec;
           auto env = proc::proc.get_env();
-          boost::filesystem::path working_dir = proc::find_working_directory(cmd.cmd_val, env);
-          auto child = platf::run_command(cmd.elevated, true, cmd.cmd_val, working_dir, env, nullptr, ec, nullptr);
+          const auto launch = proc::resolve_launch(cmd.cmd_val, {}, env);
+          boost::filesystem::path working_dir = launch.working_dir;
+          auto child = platf::run_command(cmd.elevated, true, launch.command, working_dir, env, nullptr, ec, nullptr);
 
           if (ec) {
             BOOST_LOG(error) << "Failed to execute server command: " << ec.message();

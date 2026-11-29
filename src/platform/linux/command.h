@@ -60,7 +60,8 @@ namespace platf::command {
    * double quotes keep everything but a backslash before `$`, a backtick, `"`, another backslash or a newline, and a backslash
    * outside quotes keeps the next character (a backslash and newline join lines). Quoted and unquoted parts next to
    * each other form one word, and `''` gives an empty word. `$VAR`, `$(...)`, globs, `|`, `>` and the like are
-   * left as they are; run the command with `sh -c '...'` for those.
+   * passed through to the program; run the command with `sh -c '...'` for shell expansion. In apps.json, Apollo's
+   * own `$(NAME)` environment substitution runs first: write `$$(...)` to pass a literal command substitution on.
    * @param cmd The command line.
    * @return The words, or nullopt if there are none or a quote is not closed.
    */

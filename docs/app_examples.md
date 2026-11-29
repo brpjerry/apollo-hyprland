@@ -132,20 +132,23 @@ and applications to Sunshine.
 }
 
 #### Binary (w/ working directory
+On Linux a command without a `/` is looked up in `PATH` only, as in a shell: name a program in the working directory
+as `./program`.
+
 @tabs_grouped{platform|:|
   @tab{FreeBSD |:| <!-- -->
     \| Field             \| Value                                                        \|
     \|-------------------\|--------------------------------------------------------------\|
     \| Application Name  \| @code{}Surviving Mars@endcode                                \|
-    \| Command           \| @code{}MarsSteam@endcode                                     \|
-    \| Working Directory \| @code{}$(HOME)/.steam/steam/SteamApps/common/Survivng Mars@endcode \|
+    \| Command           \| @code{}./MarsSteam@endcode                                   \|
+    \| Working Directory \| @code{}$(HOME)/.steam/steam/SteamApps/common/Surviving Mars@endcode \|
   }
   @tab{Linux |:| <!-- -->
     \| Field             \| Value                                                        \|
     \|-------------------\|--------------------------------------------------------------\|
     \| Application Name  \| @code{}Surviving Mars@endcode                                \|
-    \| Command           \| @code{}MarsSteam@endcode                                     \|
-    \| Working Directory \| @code{}$(HOME)/.steam/steam/SteamApps/common/Survivng Mars@endcode \|
+    \| Command           \| @code{}./MarsSteam@endcode                                   \|
+    \| Working Directory \| @code{}$(HOME)/.steam/steam/SteamApps/common/Surviving Mars@endcode \|
   }
   @tab{macOS |:| <!-- -->
     \| Field             \| Value                                                        \|

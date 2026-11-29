@@ -260,6 +260,31 @@ namespace proc {
   find_working_directory(const std::string &cmd, const boost::process::v1::environment &env);
 
   /**
+   * @brief A command ready for platf::run_command(): what to run, and where.
+   */
+  struct launch_t {
+    std::string command;  ///< The command; on Linux with its program resolved to an absolute path.
+    boost::filesystem::path working_dir;  ///< The directory the command starts in.
+  };
+
+  /**
+   * @brief Resolve a configured command and its working directory once, for platf::run_command().
+   *
+   * On Linux the program is looked up a single time: a bare name in the child's PATH (relative entries such as `bin`
+   * against the working directory, or Apollo's own directory when none is configured), a relative path against the
+   * working directory. The command then names that file by its absolute path, so run_command() does not look it up
+   * again from the directory it inferred. Without a configured directory, the program's directory is used. URLs and
+   * commands that cannot be split are left as they are. Elsewhere only the working directory is filled in
+   * (find_working_directory()).
+   *
+   * @param command The command line, after prepare_command().
+   * @param working_dir The configured working directory, or empty to use the program's.
+   * @param env The child's environment.
+   * @return The command and the directory to run it in.
+   */
+  launch_t resolve_launch(const std::string &command, const std::string &working_dir, const boost::process::v1::environment &env);
+
+  /**
    * @brief Calculate a stable id based on name and image data
    * @return Tuple of id calculated without index (for use if no collision) and one with.
    *

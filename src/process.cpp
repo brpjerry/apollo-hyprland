@@ -156,9 +156,12 @@ namespace proc {
    * @return Directory used to launch the command, falling back to PATH lookup when needed.
    */
   boost::filesystem::path find_working_directory(const std::string &cmd, const boost::process::v1::environment &env) {
+#if !defined(_WIN32) && !defined(__APPLE__)
+    // The directory run_command() will use for the program it runs.
+    return resolve_launch(cmd, {}, env).working_dir;
+#else
     // Parse the raw command string into parts to get the actual command portion
     std::vector<std::string> parts;
-#if defined(_WIN32) || defined(__APPLE__)
     try {
   #ifdef _WIN32
       parts = boost::program_options::split_winmain(cmd);
@@ -169,12 +172,6 @@ namespace proc {
       BOOST_LOG(error) << "Boost failed to parse command ["sv << cmd << "] because " << err.what();
       return boost::filesystem::path();
     }
-#else
-    // The same words platf::run_command() runs.
-    if (auto words = platf::command::split(cmd)) {
-      parts = std::move(*words);
-    }
-#endif
     if (parts.empty()) {
       BOOST_LOG(error) << "Unable to parse command: "sv << cmd;
       return boost::filesystem::path();
@@ -197,16 +194,7 @@ namespace proc {
         const std::vector<boost::filesystem::path> search_dirs {path_entries.begin(), path_entries.end()};
         cmd_path = boost::process::v1::search_path(parts.at(0), search_dirs);
       } else {
-#if defined(_WIN32) || defined(__APPLE__)
         cmd_path = boost::process::v1::search_path(parts.at(0));
-#else
-        // The list platf::run_command() searches without a PATH.
-        std::vector<boost::filesystem::path> search_dirs;
-        for (const auto dir : std::views::split(std::string_view {platf::command::default_search_path}, ':')) {
-          search_dirs.emplace_back(std::string {dir.begin(), dir.end()});
-        }
-        cmd_path = boost::process::v1::search_path(parts.at(0), search_dirs);
-#endif
       }
       if (cmd_path.empty()) {
         BOOST_LOG(error) << "Unable to find executable ["sv << parts.at(0) << "]. Is it in your PATH?"sv;
@@ -218,6 +206,69 @@ namespace proc {
 
     // Now that we have a complete path, we can just use parent_path()
     return cmd_path.parent_path();
+#endif
+  }
+
+  launch_t resolve_launch(const std::string &command, const std::string &working_dir, const boost::process::v1::environment &env) {
+    launch_t launch {command, working_dir};
+#if defined(_WIN32) || defined(__APPLE__)
+    if (working_dir.empty()) {
+      launch.working_dir = find_working_directory(command, env);
+    }
+    return launch;
+#else
+    auto words = platf::command::split(command);
+    if (!words) {
+      BOOST_LOG(error) << "Unable to parse command: "sv << command;
+      return launch;
+    }
+    if (platf::command::is_url(words->front())) {
+      return launch;
+    }
+
+    // Where relative names start from: the child's working directory, or Apollo's when it takes the program's.
+    std::error_code ec;
+    const auto base = working_dir.empty() ? std::filesystem::current_path(ec) : std::filesystem::absolute(working_dir, ec);
+    if (ec) {
+      BOOST_LOG(error) << "Unable to resolve the working directory for ["sv << command << "]: "sv << ec.message();
+      return launch;
+    }
+    const std::filesystem::path program {words->front()};
+    std::filesystem::path found;
+    if (program.has_parent_path()) {
+      found = program.is_absolute() ? program : base / program;
+    } else {
+      std::vector<std::string> entries;
+      if (const auto path_var = env.find("PATH"); path_var != env.end()) {
+        entries = path_var->to_vector();
+      } else {
+        for (const auto dir : std::views::split(std::string_view {platf::command::default_search_path}, ':')) {
+          entries.emplace_back(dir.begin(), dir.end());
+        }
+      }
+      std::vector<boost::filesystem::path> dirs;
+      for (const auto &entry : entries) {
+        const std::filesystem::path dir {entry.empty() ? "." : entry};
+        dirs.emplace_back((dir.is_absolute() ? dir : base / dir).string());
+      }
+      // Boost's default search list is not used: it reads this process's environment through a std::locale("") on
+      // POSIX, which throws when an LC_* variable names a locale that is not installed.
+      found = boost::process::v1::search_path(program.string(), dirs).string();
+      if (found.empty()) {
+        BOOST_LOG(error) << "Unable to find executable ["sv << program.string() << "]. Is it in your PATH?"sv;
+        return launch;
+      }
+    }
+    found = found.lexically_normal();
+    BOOST_LOG(debug) << "Resolved target ["sv << program.string() << "] to path ["sv << found.string() << ']';
+
+    words->front() = found.string();
+    launch.command = platf::command::to_string(*words);
+    if (working_dir.empty()) {
+      launch.working_dir = found.parent_path().string();
+    }
+    return launch;
+#endif
   }
 
   std::string prepare_command(const std::string &command) {
@@ -627,11 +678,10 @@ namespace proc {
       }
 
       const auto command = prepare_command(cmd.do_cmd);
-      boost::filesystem::path working_dir = _app.working_dir.empty() ?
-                                              find_working_directory(command, _env) :
-                                              boost::filesystem::path(_app.working_dir);
+      const auto launch = resolve_launch(command, _app.working_dir, _env);
+      boost::filesystem::path working_dir = launch.working_dir;
       BOOST_LOG(info) << "Executing Do Cmd: ["sv << command << "] elevated: " << cmd.elevated;
-      auto child = platf::run_command(cmd.elevated, true, command, working_dir, _env, _pipe.get(), ec, nullptr);
+      auto child = platf::run_command(cmd.elevated, true, launch.command, working_dir, _env, _pipe.get(), ec, nullptr);
 
       if (!wait_for_prep_command(child, command, ec, _app.cmd.empty())) {
         if (!ec && child.valid()) {
@@ -645,11 +695,10 @@ namespace proc {
 
     for (auto &cmd : _app.detached) {
       const auto command = prepare_command(cmd);
-      boost::filesystem::path working_dir = _app.working_dir.empty() ?
-                                              find_working_directory(command, _env) :
-                                              boost::filesystem::path(_app.working_dir);
+      const auto launch = resolve_launch(command, _app.working_dir, _env);
+      boost::filesystem::path working_dir = launch.working_dir;
       BOOST_LOG(info) << "Spawning ["sv << command << "] in ["sv << working_dir << ']';
-      auto child = platf::run_command(_app.elevated, true, command, working_dir, _env, _pipe.get(), ec, nullptr);
+      auto child = platf::run_command(_app.elevated, true, launch.command, working_dir, _env, _pipe.get(), ec, nullptr);
       if (ec) {
         BOOST_LOG(warning) << "Couldn't spawn ["sv << command << "]: System: "sv << ec.message();
       } else {
@@ -662,11 +711,10 @@ namespace proc {
       placebo = true;
     } else {
       const auto command = prepare_command(_app.cmd);
-      boost::filesystem::path working_dir = _app.working_dir.empty() ?
-                                              find_working_directory(command, _env) :
-                                              boost::filesystem::path(_app.working_dir);
+      const auto launch = resolve_launch(command, _app.working_dir, _env);
+      boost::filesystem::path working_dir = launch.working_dir;
       BOOST_LOG(info) << "Executing: ["sv << command << "] in ["sv << working_dir << ']';
-      _process = platf::run_command(_app.elevated, true, command, working_dir, _env, _pipe.get(), ec, &_process_group);
+      _process = platf::run_command(_app.elevated, true, launch.command, working_dir, _env, _pipe.get(), ec, &_process_group);
       if (ec) {
         BOOST_LOG(warning) << "Couldn't run ["sv << command << "]: System: "sv << ec.message();
         return -1;
@@ -835,11 +883,10 @@ namespace proc {
             continue;
           }
 
-          boost::filesystem::path working_dir = app_working_dir.empty() ?
-                                                  find_working_directory(cmd.do_cmd, _env) :
-                                                  boost::filesystem::path(app_working_dir);
+          const auto launch = resolve_launch(cmd.do_cmd, app_working_dir, _env);
+          boost::filesystem::path working_dir = launch.working_dir;
           BOOST_LOG(info) << "Executing Resume Cmd: ["sv << cmd.do_cmd << "] elevated: " << cmd.elevated;
-          auto child = platf::run_command(cmd.elevated, true, cmd.do_cmd, working_dir, _env, nullptr, ec, nullptr);
+          auto child = platf::run_command(cmd.elevated, true, launch.command, working_dir, _env, nullptr, ec, nullptr);
 
           if (ec) {
             BOOST_LOG(error) << "Couldn't run ["sv << cmd.do_cmd << "]: System: "sv << ec.message();
@@ -890,11 +937,10 @@ namespace proc {
             continue;
           }
 
-          boost::filesystem::path working_dir = app_working_dir.empty() ?
-                                                  find_working_directory(cmd.undo_cmd, _env) :
-                                                  boost::filesystem::path(app_working_dir);
+          const auto launch = resolve_launch(cmd.undo_cmd, app_working_dir, _env);
+          boost::filesystem::path working_dir = launch.working_dir;
           BOOST_LOG(info) << "Executing Pause Cmd: ["sv << cmd.undo_cmd << "] elevated: " << cmd.elevated;
-          auto child = platf::run_command(cmd.elevated, true, cmd.undo_cmd, working_dir, _env, nullptr, ec, nullptr);
+          auto child = platf::run_command(cmd.elevated, true, launch.command, working_dir, _env, nullptr, ec, nullptr);
 
           if (ec) {
             BOOST_LOG(error) << "Couldn't run ["sv << cmd.undo_cmd << "]: System: "sv << ec.message();
@@ -942,11 +988,10 @@ namespace proc {
       }
 
       const auto command = prepare_command(cmd.undo_cmd);
-      boost::filesystem::path working_dir = _app.working_dir.empty() ?
-                                              find_working_directory(command, _env) :
-                                              boost::filesystem::path(_app.working_dir);
+      const auto launch = resolve_launch(command, _app.working_dir, _env);
+      boost::filesystem::path working_dir = launch.working_dir;
       BOOST_LOG(info) << "Executing Undo Cmd: ["sv << command << ']';
-      auto child = platf::run_command(cmd.elevated, true, command, working_dir, _env, _pipe.get(), ec, nullptr);
+      auto child = platf::run_command(cmd.elevated, true, launch.command, working_dir, _env, _pipe.get(), ec, nullptr);
 
       if (ec) {
         BOOST_LOG(warning) << "System: "sv << ec.message();

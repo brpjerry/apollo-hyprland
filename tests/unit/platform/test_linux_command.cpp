@@ -80,7 +80,7 @@ namespace {
       fs::create_directories(bin);
       log = tmp.path / "log";
       // Each fake records its name and arguments, one per line, then behaves like the real tool would here.
-      const std::string record = "{ echo \"$0\"; for a in \"$@\"; do echo \"[$a]\"; done; } >> '" + log.string() + "'\n";
+      const std::string record = "{ echo \"$0\"; for a in \"$@\"; do echo \"[$a]\"; done; } >> " + platf::command::to_string({log.string()}) + "\n";
       write_script(bin / "xdg-open", record);
       write_script(bin / "pkexec", record + "[ -n \"$FAKE_DENY\" ] && exit 126\nexec \"$@\"\n");
       write_script(bin / "sudo", record + "[ \"$1\" = -n ] && shift\n[ \"$1\" = -- ] && shift\nexec \"$@\"\n");
@@ -146,7 +146,9 @@ TEST(LinuxCommandTest, PlainCommandsRunAsTheirWords) {
   ASSERT_TRUE(p);
   EXPECT_FALSE(p->url);
   EXPECT_EQ(p->argv, (strings {"steam", "-gamepadui"}));
-  EXPECT_EQ(plan(R"(sh -c 'date > "$XDG_RUNTIME_DIR/x"')", {})->argv, (strings {"sh", "-c", R"(date > "$XDG_RUNTIME_DIR/x")"}));
+  p = plan(R"(sh -c 'date > "$XDG_RUNTIME_DIR/x"')", {});
+  ASSERT_TRUE(p);
+  EXPECT_EQ(p->argv, (strings {"sh", "-c", R"(date > "$XDG_RUNTIME_DIR/x")"}));
 
   EXPECT_FALSE(plan("", {}));
   EXPECT_FALSE(plan("   ", {}));
@@ -312,7 +314,7 @@ TEST(LinuxCommandTest, TerminalIsFoundInTheChildsEnvironment) {
   fake_tools_t tools {"terminal"};
   auto child_bin = tools.tmp.path / "child-bin";
   fs::create_directories(child_bin);
-  const std::string record = "{ echo \"$0\"; for a in \"$@\"; do echo \"[$a]\"; done; } >> '" + tools.log.string() + "'\n";
+  const std::string record = "{ echo \"$0\"; for a in \"$@\"; do echo \"[$a]\"; done; } >> " + platf::command::to_string({tools.log.string()}) + "\n";
   write_script(child_bin / "foot", record + "exec \"$@\"\n");
   write_script(child_bin / "sudo", record + "[ \"$1\" = -- ] && shift\nexec \"$@\"\n");
   EXPECT_EQ(tools.run(true, "/bin/sh -c 'exit 0'", "/", {{"PATH", child_bin.string()}, {"TERMINAL", ""}}), 0);
