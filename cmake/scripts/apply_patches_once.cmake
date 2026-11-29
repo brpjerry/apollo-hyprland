@@ -19,20 +19,59 @@ string(REPLACE "|" ";" _patches "${PATCH_FILES}")
 list(LENGTH _patches _count)
 set(_refetch "Delete the source and populate directories under _deps (or the CPM cache entry) so it is fetched again.")
 
-# Files the patches touch: both sides of their file headers, so a file a patch deletes ("+++ /dev/null") is included.
+# Files the patches touch. git reads the patch the way patch does, hunk by hunk, so text inside a hunk is never taken
+# for a file header; it names a file a patch deletes by its old path, and with core.quotePath=false it gives UTF-8 names
+# as they are. A name it still quotes (a quote, backslash or control character in it), a rename or copy, or a semicolon
+# (a CMake list separator) stops the configure: such a file could be patched in the scratch tree but never copied back.
+find_program(GIT_EXECUTABLE git)
 set(_files "")
+# git apply in a subdirectory of a repository leaves out files outside that subdirectory, so it must not look above
+# the source directory (a copy of the sources inside another repository).
+file(REAL_PATH "${CMAKE_CURRENT_SOURCE_DIR}" _source_dir)
+get_filename_component(_source_parent "${_source_dir}" DIRECTORY)
 foreach(_patch IN LISTS _patches)
-    file(STRINGS "${_patch}" _targets REGEX "^(--- \"?a/|\\+\\+\\+ \"?b/)")
-    foreach(_target IN LISTS _targets)
-        # A quoted path (git's core.quotePath) or one with a semicolon (a CMake list separator) would be patched in the
-        # scratch tree but never copied back.
-        if(_target MATCHES "^(--- |\\+\\+\\+ )\"" OR _target MATCHES ";" OR NOT _target MATCHES "^(--- a/|\\+\\+\\+ b/)")
-            message(FATAL_ERROR "Unsupported path in ${_patch}: ${_target}. Regenerate the patch with "
-                    "git -c core.quotePath=false, and without semicolons in file names.")
+    if(GIT_EXECUTABLE)
+        execute_process(COMMAND "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${_source_parent}"
+                    "${GIT_EXECUTABLE}" -c core.quotePath=false apply --numstat --summary "${_patch}"
+                WORKING_DIRECTORY "${_source_dir}"
+                OUTPUT_VARIABLE _numstat ERROR_VARIABLE _error RESULT_VARIABLE _result)
+        if(NOT _result EQUAL 0)
+            message(FATAL_ERROR "git cannot read ${_patch}: ${_error}")
         endif()
-        string(REGEX REPLACE "^(--- a/|\\+\\+\\+ b/)([^\t]*).*$" "\\2" _target "${_target}")
-        list(APPEND _files "${_target}")
-    endforeach()
+        if(_numstat MATCHES ";")
+            message(FATAL_ERROR "Unsupported file name (a semicolon) in ${_patch}")
+        endif()
+        string(REPLACE "\n" ";" _lines "${_numstat}")
+        foreach(_line IN LISTS _lines)
+            if(_line STREQUAL "")
+                continue()
+            endif()
+            # --summary lines: creations and deletions are in the numstat lines already; renames and copies name only
+            # their new path there.
+            if(_line MATCHES "^ (rename|copy) ")
+                message(FATAL_ERROR "Unsupported rename or copy in ${_patch}:${_line}")
+            endif()
+            if(_line MATCHES "^ ")
+                continue()
+            endif()
+            if(NOT _line MATCHES "^[-0-9]+\t[-0-9]+\t(.+)$")
+                message(FATAL_ERROR "Unexpected output from git apply --numstat for ${_patch}: ${_line}")
+            endif()
+            set(_target "${CMAKE_MATCH_1}")
+            if(_target MATCHES "^\"" OR _target MATCHES " => ")
+                message(FATAL_ERROR "Unsupported file name (quoted by git) or rename in ${_patch}: ${_target}")
+            endif()
+            list(APPEND _files "${_target}")
+        endforeach()
+    else()
+        # Without git (only a tree that is not a git checkout gets here): both sides of the file headers. A wrong list
+        # only makes the reverse check below fail, and the patches are then applied to the tree itself.
+        file(STRINGS "${_patch}" _targets ENCODING UTF-8 REGEX "^(--- a/|\\+\\+\\+ b/)")
+        foreach(_target IN LISTS _targets)
+            string(REGEX REPLACE "^(--- a/|\\+\\+\\+ b/)([^\t]*).*$" "\\2" _target "${_target}")
+            list(APPEND _files "${_target}")
+        endforeach()
+    endif()
 endforeach()
 list(REMOVE_DUPLICATES _files)
 
@@ -45,7 +84,6 @@ set(_scratch "${CMAKE_CURRENT_BINARY_DIR}/.apollo-patch-check-${_suffix}")
 # old contents of a file that is written are kept in <source>-apollo-patch-backup/, in case they were local work.
 # Tracked changes in any other file are never touched: the configure stops instead, since they may be local work (or a
 # file an edited patch no longer touches at all). Untracked files are left alone (the dependency may generate some).
-find_program(GIT_EXECUTABLE git)
 set(_git_tree FALSE)
 if(GIT_EXECUTABLE)
     execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse --show-toplevel
