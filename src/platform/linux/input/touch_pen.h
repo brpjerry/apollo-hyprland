@@ -58,6 +58,16 @@ namespace platf::touch_pen {
   pen_input_t pen_event(const pen_input_t &pen, pen_state_t &state);
 
   /**
+   * @brief Whether a pen event swaps the tool over the device (pen to eraser or back) while one stays in proximity.
+   * @details The old tool then has to leave before the event's button changes are submitted: libvirtualhid submits
+   *          them first, and would otherwise press a button on the old tool and again on the new one.
+   * @param before State before the event.
+   * @param after State after pen_event() applied the event.
+   * @return True when both states are in proximity with different tools.
+   */
+  bool pen_tool_changes(const pen_state_t &before, const pen_state_t &after);
+
+  /**
    * @brief Suffix for a client's device names, unique on the host, e.g. " (client 4242-3)".
    * @details Hyprland binds devices to an output by name, so clients must not share names, not even with the clients
    * of another Apollo process on the same compositor: the process id keeps them apart.

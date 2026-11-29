@@ -168,6 +168,28 @@ TEST(TouchPenTest, PenContactWithUnknownPressureTouches) {
 }
 
 // Bugs caught: 0, False positives: 0
+TEST(TouchPenTest, PenToolChangesOnlyBetweenToolsInProximity) {
+  pen_state_t before;
+  pen_event(pen(LI_TOUCH_EVENT_HOVER, LI_TOOL_TYPE_PEN), before);
+  auto after = before;
+  pen_event(pen(LI_TOUCH_EVENT_HOVER, LI_TOOL_TYPE_ERASER), after);
+  EXPECT_TRUE(pen_tool_changes(before, after));
+  // The same tool, an unnamed tool, or a tool that is leaving: no swap.
+  after = before;
+  pen_event(pen(LI_TOUCH_EVENT_MOVE, LI_TOOL_TYPE_UNKNOWN), after);
+  EXPECT_FALSE(pen_tool_changes(before, after));
+  after = before;
+  pen_event(pen(LI_TOUCH_EVENT_HOVER_LEAVE, LI_TOOL_TYPE_ERASER), after);
+  EXPECT_FALSE(pen_tool_changes(before, after));
+  // Coming into proximity as another tool is not a swap either: nothing was over the device.
+  auto out = before;
+  pen_event(pen(LI_TOUCH_EVENT_HOVER_LEAVE, LI_TOOL_TYPE_UNKNOWN), out);
+  after = out;
+  pen_event(pen(LI_TOUCH_EVENT_HOVER, LI_TOOL_TYPE_ERASER), after);
+  EXPECT_FALSE(pen_tool_changes(out, after));
+}
+
+// Bugs caught: 0, False positives: 0
 TEST(TouchPenTest, ClientDeviceNamesAreUnique) {
   EXPECT_EQ(client_device_suffix(4242, 3), " (client 4242-3)");
   EXPECT_NE(client_device_suffix(4242, 3), client_device_suffix(4242, 31));
@@ -286,6 +308,23 @@ TEST_F(LinuxTouchPenTest, CancelAllLiftsEverything) {
   // And the destructor does the same with contacts still down.
   platf::touch_update(client.get(), port(), touch(LI_TOUCH_EVENT_DOWN, 3));
   client.reset();
+}
+
+// Bugs caught: 0, False positives: 0
+TEST_F(LinuxTouchPenTest, ToolSwapTakesTheOldToolOutBeforeItsButtons) {
+  start(nullptr);
+  platf::pen_update(client.get(), port(), pen(LI_TOUCH_EVENT_HOVER, LI_TOOL_TYPE_PEN, 0.25f, 0.75f));
+  const auto before = context().pen->submit_count();
+
+  // The eraser comes in with the barrel button down: the pen leaves, then the button, then the eraser.
+  platf::pen_update(client.get(), port(), pen(LI_TOUCH_EVENT_HOVER, LI_TOOL_TYPE_ERASER, 0.3f, 0.7f, 0.5f, LI_PEN_BUTTON_PRIMARY));
+  EXPECT_EQ(context().pen->submit_count(), before + 3);
+  EXPECT_EQ(context().pen->last_submitted_tool().tool, lvh::PenToolType::eraser);
+  EXPECT_TRUE(context().pressed_pen_buttons.contains(lvh::PenButton::primary));
+
+  // Staying the eraser: no leave.
+  platf::pen_update(client.get(), port(), pen(LI_TOUCH_EVENT_HOVER, LI_TOOL_TYPE_UNKNOWN, 0.3f, 0.7f, 0.5f, LI_PEN_BUTTON_PRIMARY));
+  EXPECT_EQ(context().pen->submit_count(), before + 4);
 }
 
 // Bugs caught: 0, False positives: 0

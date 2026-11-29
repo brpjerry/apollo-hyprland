@@ -264,6 +264,7 @@ TEST_F(TouchPenUinputTest, PenTabletThroughLibinput) {
   struct seen_t {
     std::vector<libinput_event_type> types;
     bool tip_down = false;
+    std::vector<libinput_tablet_tool_proximity_state> proximity;
     bool has_rotation = false;
     double rotation = -1;
     double x = -1;
@@ -278,6 +279,9 @@ TEST_F(TouchPenUinputTest, PenTabletThroughLibinput) {
       },
       [&](libinput_event *ev) {
         seen.types.push_back(libinput_event_get_type(ev));
+        if (libinput_event_get_type(ev) == LIBINPUT_EVENT_TABLET_TOOL_PROXIMITY) {
+          seen.proximity.push_back(libinput_event_tablet_tool_get_proximity_state(libinput_event_get_tablet_tool_event(ev)));
+        }
         if (auto t = libinput_event_get_tablet_tool_event(ev)) {
           seen.x = libinput_event_tablet_tool_get_x_transformed(t, 1920);
           seen.has_rotation = libinput_tablet_tool_has_rotation(libinput_event_tablet_tool_get_tool(t));
@@ -322,13 +326,35 @@ TEST_F(TouchPenUinputTest, PenTabletThroughLibinput) {
 
   // Leaving: proximity out.
   auto leave = collect(stylus(LI_TOUCH_EVENT_HOVER_LEAVE, 0.0f));
-  EXPECT_EQ(std::ranges::count(leave.types, LIBINPUT_EVENT_TABLET_TOOL_PROXIMITY), 1);
+  EXPECT_EQ(leave.proximity, std::vector {LIBINPUT_TABLET_TOOL_PROXIMITY_STATE_OUT});
 
   // A cancel during contact lifts the tip and leaves proximity.
-  collect(stylus(LI_TOUCH_EVENT_DOWN, 0.5f));
+  auto back = collect(stylus(LI_TOUCH_EVENT_DOWN, 0.5f));
+  EXPECT_EQ(back.proximity, std::vector {LIBINPUT_TABLET_TOOL_PROXIMITY_STATE_IN});
   auto cancel = collect(stylus(LI_TOUCH_EVENT_CANCEL_ALL, 0.0f));
   EXPECT_EQ(std::ranges::count(cancel.types, LIBINPUT_EVENT_TABLET_TOOL_TIP), 1);
-  EXPECT_EQ(std::ranges::count(cancel.types, LIBINPUT_EVENT_TABLET_TOOL_PROXIMITY), 1);
+  EXPECT_EQ(cancel.proximity, std::vector {LIBINPUT_TABLET_TOOL_PROXIMITY_STATE_OUT});
+
+  // Pen to eraser with the barrel button down in the same event: only the eraser gets the button.
+  collect(stylus(LI_TOUCH_EVENT_HOVER, 0.5f));
+  auto eraser = stylus(LI_TOUCH_EVENT_HOVER, 0.5f);
+  eraser.toolType = LI_TOOL_TYPE_ERASER;
+  eraser.penButtons = LI_PEN_BUTTON_PRIMARY;
+  std::vector<libinput_tablet_tool_type> pressed_on;
+  g->send(
+    [&] {
+      platf::pen_update(client.get(), port, eraser);
+    },
+    [&](libinput_event *ev) {
+      if (libinput_event_get_type(ev) == LIBINPUT_EVENT_TABLET_TOOL_BUTTON) {
+        auto t = libinput_event_get_tablet_tool_event(ev);
+        if (libinput_event_tablet_tool_get_button_state(t) == LIBINPUT_BUTTON_STATE_PRESSED) {
+          pressed_on.push_back(libinput_tablet_tool_get_type(libinput_event_tablet_tool_get_tool(t)));
+        }
+      }
+    }
+  );
+  EXPECT_EQ(pressed_on, std::vector {LIBINPUT_TABLET_TOOL_TYPE_ERASER});
 }
 
 #endif

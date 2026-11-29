@@ -417,7 +417,18 @@ namespace platf {
       return;
     }
 
-    auto event = touch_pen::pen_event(pen, raw.pen_state);
+    auto next_state = raw.pen_state;
+    auto event = touch_pen::pen_event(pen, next_state);
+    if (touch_pen::pen_tool_changes(raw.pen_state, next_state)) {
+      // Take the old tool out first, so the event's button changes go to the new tool only.
+      auto leave = context.pen->last_submitted_tool();
+      leave.transition = lvh::PointerTransition::leave;
+      if (const auto status = context.pen->place_tool(leave); !status.ok()) {
+        log_failure("take the libvirtualhid pen tool out of proximity"sv, status);
+        return;
+      }
+    }
+    raw.pen_state = next_state;
     const auto port = device_port(raw.pen_binder, touch_port, event);
     virtualhid::pen_update(context, port, event);
   }
