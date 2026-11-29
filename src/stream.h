@@ -5,6 +5,8 @@
 #pragma once
 
 // standard includes
+#include <cstdint>
+#include <optional>
 #include <utility>
 
 // lib includes
@@ -21,6 +23,17 @@ namespace stream {
   constexpr auto AUDIO_STREAM_PORT = 11;  ///< GameStream base-port offset used for the audio UDP stream.
 
   struct session_t;
+
+  /**
+   * @brief Combine a client's report of lost frames with a report the encoder has not picked up yet.
+   * @details The encoder takes one pending range: a newer report replacing an older one would leave the older losses
+   *          referenced. The encoder falls back to an IDR frame when the merged range is too large.
+   *
+   * @param pending Range still waiting for the encoder, if any.
+   * @param report First and last lost frame of the new report.
+   * @return Range covering both.
+   */
+  std::pair<std::int64_t, std::int64_t> merge_ref_frame_invalidation(const std::optional<std::pair<std::int64_t, std::int64_t>> &pending, std::pair<std::int64_t, std::int64_t> report);
 
   /**
    * @brief Stream configuration shared by capture and network senders.

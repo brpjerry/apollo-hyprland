@@ -27,6 +27,7 @@ namespace stream {
   std::optional<std::pair<std::uint16_t, std::string_view>> parse_control_packet(const ENetPacket &packet);
   std::optional<std::uint8_t> server_cmd_index(std::string_view payload);
   bool test_receive_ping_endpoints(bool session_id_pings);
+  std::pair<std::int64_t, std::int64_t> merge_ref_frame_invalidation(const std::optional<std::pair<std::int64_t, std::int64_t>> &pending, std::pair<std::int64_t, std::int64_t> report);
 
   namespace fec {
     /**
@@ -38,6 +39,16 @@ namespace stream {
     int max_data_shards(int percentage);
   }  // namespace fec
 }  // namespace stream
+
+// Bugs caught: 0, False positives: 0
+TEST(StreamRefFrameInvalidationTests, ASecondLossReportKeepsTheFirstPendingRange) {
+  // Nothing pending: the report as it is.
+  EXPECT_EQ(stream::merge_ref_frame_invalidation(std::nullopt, {10, 12}), (std::pair<std::int64_t, std::int64_t> {10, 12}));
+  // Frames 10-12 still wait for the encoder when 20-21 are reported lost too: both must be invalidated.
+  EXPECT_EQ(stream::merge_ref_frame_invalidation(std::pair<std::int64_t, std::int64_t> {10, 12}, {20, 21}), (std::pair<std::int64_t, std::int64_t> {10, 21}));
+  // Reports can arrive out of order.
+  EXPECT_EQ(stream::merge_ref_frame_invalidation(std::pair<std::int64_t, std::int64_t> {20, 21}, {10, 12}), (std::pair<std::int64_t, std::int64_t> {10, 21}));
+}
 
 /**
  * @brief Preserve the 8-bit shard limits for disabled, default, and maximum FEC.
