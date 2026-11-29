@@ -55,7 +55,9 @@ TEST(ThreadSafeEvent, PeekIsSynchronizedWithRaiseAndStop) {
     raised = true;
   }};
   while (!raised) {
-    event.peek();
+    if (!event.peek()) {
+      std::this_thread::yield();
+    }
   }
   raiser.join();
   EXPECT_TRUE(event.peek());
@@ -73,8 +75,9 @@ TEST(ThreadSafeEvent, PeekIsSynchronizedWithRaiseAndStop) {
     stopped = true;
   }};
   while (!stopped) {
-    event.peek();
-    event.running();
+    if (!event.running() || !event.peek()) {
+      std::this_thread::yield();
+    }
   }
   stopper.join();
   EXPECT_FALSE(event.peek());

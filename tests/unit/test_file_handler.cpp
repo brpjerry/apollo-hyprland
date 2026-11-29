@@ -113,6 +113,7 @@ TEST(FileHandlerTests, ReadMissingFileTest) {
   #include <string_view>
   #include <sys/stat.h>
   #include <sys/xattr.h>
+  #include <thread>
   #include <unistd.h>
   #include <vector>
 
@@ -239,12 +240,15 @@ TEST(FileHandlerTests, WriteFileKeepsHardLinksAndAccessAcls) {
   std::vector<boost::filesystem::path> path_dirs;
   if (const char *path = std::getenv("PATH")) {
     std::string_view rest {path};
-    while (!rest.empty()) {
+    // An empty entry (e.g. a trailing colon) is the current directory, as in any POSIX PATH lookup.
+    for (;;) {
       const auto colon = rest.find(':');
-      if (const auto dir_entry = rest.substr(0, colon); !dir_entry.empty()) {
-        path_dirs.emplace_back(std::string {dir_entry});
+      const auto dir_entry = rest.substr(0, colon);
+      path_dirs.emplace_back(dir_entry.empty() ? std::string {"."} : std::string {dir_entry});
+      if (colon == std::string_view::npos) {
+        break;
       }
-      rest = colon == std::string_view::npos ? std::string_view {} : rest.substr(colon + 1);
+      rest.remove_prefix(colon + 1);
     }
   }
   const auto setfacl = bp::search_path("setfacl", path_dirs);
@@ -299,20 +303,26 @@ TEST(FileHandlerTests, InPlaceWriteLeavesAFileReplacedMeanwhileAlone) {
   // A FIFO put in its place doesn't block the write.
   fs::remove(file);
   ASSERT_EQ(::mkfifo(file.c_str(), 0600), 0);
+  // Readable by us whatever the umask, so the recovery reader below can open it.
+  ASSERT_EQ(::chmod(file.c_str(), 0600), 0);
   struct stat fifo {};
   ASSERT_EQ(::stat(file.c_str(), &fifo), 0);
-  auto result = std::async(std::launch::async, [&] {
-    return file_handler::detail::write_in_place(file.c_str(), "ours", fifo.st_dev, fifo.st_ino);
-  });
+  // On a detached thread with its own copies: if the writer blocks and can't be released, the test fails rather than
+  // waiting for it (the thread is then left behind). A death test can't run here: BaseTest already captures stderr.
+  std::packaged_task<int()> task {[path = file.string(), device = fifo.st_dev, inode = fifo.st_ino] {
+    return file_handler::detail::write_in_place(path.c_str(), "ours", device, inode);
+  }};
+  auto result = task.get_future();
+  std::thread {std::move(task)}.detach();
   const bool finished = result.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
   if (!finished) {
-    // A writer stuck opening the FIFO waits for a reader: give it one, so the test fails instead of hanging the suite.
-    // (A death test can't run here: BaseTest already captures stderr.)
+    // A writer stuck opening the FIFO waits for a reader: give it one so it can return.
     const int reader = ::open(file.c_str(), O_RDONLY | O_NONBLOCK);
-    result.wait();
+    const bool released = result.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
     if (reader >= 0) {
       ::close(reader);
     }
+    ASSERT_TRUE(released) << "Opening the FIFO blocked, and a reader couldn't release it";
   }
   EXPECT_TRUE(finished) << "Opening the FIFO blocked";
   EXPECT_NE(result.get(), 0);

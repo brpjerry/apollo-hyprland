@@ -616,15 +616,16 @@ TEST_F(UnsavableClientStateTest, RetryingAnUnpairRetriesItsSave) {
     out << "{}";
   }
   EXPECT_TRUE(nvhttp::unpair_client(uuid));
+  // Right after the successful save (before any reset): nothing is pending, and the client is just not found.
+  nvhttp::get_all_clients(&pending);
+  EXPECT_FALSE(pending);
+  EXPECT_FALSE(nvhttp::unpair_client(uuid).applied);
+
+  // The file holds the removal.
   nvhttp::test_support::reset_client_state();
   nvhttp::test_support::reload_client_state();
   ASSERT_EQ(nvhttp::get_all_clients().size(), 1);
   EXPECT_EQ(nvhttp::get_all_clients().at(0).at("uuid"), first_uuid);
-
-  // With everything saved, an unknown client is just not found.
-  EXPECT_FALSE(nvhttp::unpair_client(uuid).applied);
-  nvhttp::get_all_clients(&pending);
-  EXPECT_FALSE(pending);
 }
 
 // Bugs caught: 0, False positives: 0
