@@ -250,8 +250,6 @@ namespace wl {
     }
 
     int init(platf::mem_type_e hwdevice_type, const std::string &display_name, const ::video::config_t &config, const ext_options_t &options) {
-      // Exact intervals for fractional (NTSC) rates too.
-      delay = ::video::capture_frame_interval(config);
       mem_type = hwdevice_type;
       this->options = options;
 
@@ -288,6 +286,11 @@ namespace wl {
 
       // The buffer size is in hardware pixels, in the orientation the compositor delivers frames.
       apply_output_geometry(*this, interface, *index, extent_t {(int) pool.spec.width, (int) pool.spec.height});
+      // Taken with the geometry, after the session opened: events dispatched while it opened (an output added,
+      // a mode set) are in both, so the touch port and the watch start from the same layout.
+      watch = watch_output(interface, *interface.monitors[*index]);
+      // Matched to a fractional refresh rate of the output.
+      delay = capture_interval(config, interface.monitors[*index]->refresh_mhz);
 
       BOOST_LOG(info) << "Capturing with ext-image-copy-capture into "sv << (pool.spec.shm ? "shared memory"sv : "dma-bufs"sv)
                       << " (format "sv << util::hex(pool.spec.format).to_string_view() << ')';
@@ -320,6 +323,8 @@ namespace wl {
     }
 
     platf::capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) override {
+      // The pacer's deadlines are kept by the poll timeout of dispatch().
+      platf::use_precise_timers();
       frame_pacer_t pacer {delay};
       auto idle_until = std::chrono::steady_clock::now() + idle_repeat_interval;
       int failures = 0;
@@ -392,8 +397,7 @@ namespace wl {
           // No buffer was free: retry soon.
           wake = std::min(wake, now + 1ms);
         }
-        auto timeout = std::chrono::ceil<std::chrono::milliseconds>(wake - now);
-        display.dispatch(std::max(timeout, 0ms));
+        display.dispatch(wake - now);
         if (display.broken()) {
           // The frame in flight will never complete.
           BOOST_LOG(error) << "Lost the Wayland connection; reinitializing capture"sv;
@@ -405,6 +409,14 @@ namespace wl {
         // with the new colorspace. The loop wakes at least every idle_repeat_interval, which bounds the delay.
         if (color.poll_changed()) {
           BOOST_LOG(info) << "Output colors changed; reinitializing capture"sv;
+          abandon_frame();
+          return platf::capture_e::reinit;
+        }
+
+        // A new scale, refresh rate, transform or position keeps the buffer constraints (and the session) as they
+        // were, but the touch port and the pacing were made for the old ones.
+        if (auto change = output_change(watch, interface)) {
+          BOOST_LOG(info) << "ext-image-copy-capture: "sv << *change << "; reinitializing capture"sv;
           abandon_frame();
           return platf::capture_e::reinit;
         }
@@ -605,6 +617,8 @@ namespace wl {
     buffer_pool_t pool;
     ext_session_t session;
     wl_output *output {nullptr};
+    /// State of the output and the layout at init(), to notice changes.
+    output_watch_t watch;
 
     bool vram;
     std::size_t frame_slot {0};
