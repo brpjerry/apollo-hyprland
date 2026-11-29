@@ -983,6 +983,13 @@ namespace stream {
     }
   }  // namespace fec
 
+  std::pair<std::int64_t, std::int64_t> merge_ref_frame_invalidation(const std::optional<std::pair<std::int64_t, std::int64_t>> &pending, std::pair<std::int64_t, std::int64_t> report) {
+    if (!pending) {
+      return report;
+    }
+    return {std::min(pending->first, report.first), std::max(pending->second, report.second)};
+  }
+
   /**
    * @brief Combines two buffers and inserts new buffers at each slice boundary of the result.
    * @param insert_size The number of bytes to insert.
@@ -992,13 +999,6 @@ namespace stream {
    *
    * @return Combined buffer with insert padding written at each slice boundary.
    */
-  std::pair<std::int64_t, std::int64_t> merge_ref_frame_invalidation(const std::optional<std::pair<std::int64_t, std::int64_t>> &pending, std::pair<std::int64_t, std::int64_t> report) {
-    if (!pending) {
-      return report;
-    }
-    return {std::min(pending->first, report.first), std::max(pending->second, report.second)};
-  }
-
   std::vector<uint8_t> concat_and_insert(uint64_t insert_size, uint64_t slice_size, const std::string_view &data1, const std::string_view &data2) {
     auto data_size = data1.size() + data2.size();
     auto pad = data_size % slice_size != 0;
@@ -1300,13 +1300,8 @@ namespace stream {
         << "firstFrame [" << firstFrame << ']' << std::endl
         << "lastFrame [" << lastFrame << ']';
 
-      // The control thread is the only producer: take a report the encoder hasn't picked up yet and raise both as one.
-      auto &events = session->video.invalidate_ref_frames_events;
-      std::optional<std::pair<std::int64_t, std::int64_t>> pending;
-      if (auto waiting = events->try_pop()) {
-        pending = *waiting;
-      }
-      events->raise(merge_ref_frame_invalidation(pending, {firstFrame, lastFrame}));
+      // Combined with a report the encoder hasn't picked up yet, so that neither loss is dropped or hidden for a moment.
+      session->video.invalidate_ref_frames_events->raise_merged(std::make_pair(firstFrame, lastFrame), merge_ref_frame_invalidation);
     });
 
     server->map(packetTypes[IDX_INPUT_DATA], [&](session_t *session, const std::string_view &payload) {

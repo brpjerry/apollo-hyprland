@@ -21,6 +21,7 @@
 
 // local includes
 #include <src/network.h>
+#include <src/thread_safe.h>
 
 namespace stream {
   std::vector<uint8_t> concat_and_insert(uint64_t insert_size, uint64_t slice_size, const std::string_view &data1, const std::string_view &data2);
@@ -39,6 +40,22 @@ namespace stream {
     int max_data_shards(int percentage);
   }  // namespace fec
 }  // namespace stream
+
+// Bugs caught: 0, False positives: 0
+TEST(StreamRefFrameInvalidationTests, MergingKeepsThePendingReportVisible) {
+  // The encoder polls with try_pop(); the merge must happen under the event's lock, never leaving it empty.
+  safe::event_t<std::pair<std::int64_t, std::int64_t>> events;
+  events.raise(std::make_pair<std::int64_t, std::int64_t>(10, 12));
+  events.raise_merged(std::make_pair<std::int64_t, std::int64_t>(20, 21), stream::merge_ref_frame_invalidation);
+  const auto merged = events.try_pop();
+  ASSERT_TRUE(merged);
+  EXPECT_EQ(*merged, (std::pair<std::int64_t, std::int64_t> {10, 21}));
+  EXPECT_FALSE(events.try_pop());
+
+  // Nothing pending: the report as it is.
+  events.raise_merged(std::make_pair<std::int64_t, std::int64_t>(30, 30), stream::merge_ref_frame_invalidation);
+  EXPECT_EQ(events.try_pop(), (std::optional<std::pair<std::int64_t, std::int64_t>> {{30, 30}}));
+}
 
 // Bugs caught: 0, False positives: 0
 TEST(StreamRefFrameInvalidationTests, ASecondLossReportKeepsTheFirstPendingRange) {

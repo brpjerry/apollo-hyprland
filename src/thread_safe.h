@@ -51,6 +51,24 @@ namespace safe {
     }
 
     /**
+     * @brief Publish a value combined with the pending one, under the same lock.
+     * @details Unlike `try_pop()` followed by `raise()`, a reader never sees the event empty in between.
+     *
+     * @tparam Merge Callable `T(const status_t &pending, T value)`.
+     * @param value New value.
+     * @param merge Combines the pending status (possibly empty) with the new value.
+     */
+    template<class Merge>
+    void raise_merged(T value, Merge &&merge) {
+      std::lock_guard lg {_lock};
+      if (!_continue) {
+        return;
+      }
+      _status = merge(_status, std::move(value));
+      _cv.notify_all();
+    }
+
+    /**
      * @brief Try to remove and return the next queued item without any further wait
      *
      * @return Removed queue item, or empty result when the queue is stopped or empty.

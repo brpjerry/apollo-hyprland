@@ -2978,10 +2978,9 @@ namespace video {
     while (true) {
       bool requested_idr_frame = false;
 
-      while (invalidate_ref_frames_events->peek()) {
-        if (auto frames = invalidate_ref_frames_events->pop(0ms)) {
-          session->invalidate_ref_frames(frames->first, frames->second);
-        }
+      // Taken under the event's lock: the control thread merges new loss reports into a pending one (raise_merged()).
+      while (auto frames = invalidate_ref_frames_events->try_pop()) {
+        session->invalidate_ref_frames(frames->first, frames->second);
       }
 
       if (idr_events->peek()) {
