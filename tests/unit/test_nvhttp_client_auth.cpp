@@ -673,6 +673,29 @@ TEST_F(UnsavableClientStateTest, RepeatingTheEnabledStateNeedsNoSave) {
   expect_state_file_untouched();
 }
 
+// The disable is in effect but not saved: repeating it must not report it saved, since a restart restores access.
+// Bugs caught: 0, False positives: 0
+TEST_F(UnsavableClientStateTest, RepeatingAnUnsavedDisableRetriesItsSave) {
+  const auto disabled = nvhttp::set_client_enabled(uuid, false);
+  ASSERT_TRUE(disabled.applied);
+  ASSERT_FALSE(disabled.saved);
+
+  const auto repeated = nvhttp::set_client_enabled(uuid, false);
+  EXPECT_TRUE(repeated.applied);
+  EXPECT_FALSE(repeated.saved);
+  expect_state_file_untouched();
+
+  // Once the file can be written, the repeat saves the disable.
+  {
+    std::ofstream out(state_file);
+    out << "{}";
+  }
+  EXPECT_TRUE(nvhttp::set_client_enabled(uuid, false));
+  nvhttp::test_support::reset_client_state();
+  nvhttp::test_support::reload_client_state();
+  EXPECT_FALSE(nvhttp::test_support::authorize_client_certificate(credentials.x509));
+}
+
 // Bugs caught: 0, False positives: 0
 TEST_F(UnsavableClientStateTest, OnlyUnsavedRemovalsArePendingUnpairs) {
   // A grant that couldn't be saved was undone: nothing is pending, and an unknown client is just not found.

@@ -271,6 +271,13 @@ namespace nvhttp {
   std::unordered_set<std::string> pending_unpairs;
 
   /**
+   * @brief Whether the last save of the client state failed, so the state file may lack a change still in effect.
+   *
+   * Guarded by `client_auth_mutex()`.
+   */
+  bool client_state_unsaved = false;
+
+  /**
    * @brief Write the current state to its backing store.
    *
    * @return `true` when the state file now holds the in-memory state.
@@ -381,8 +388,10 @@ namespace nvhttp {
    */
   bool save_state() {
     if (!config::sunshine.flags[config::flag::FRESH_STATE] && !write_state()) {
+      client_state_unsaved = true;
       return false;
     }
+    client_state_unsaved = false;
     pending_unpairs.clear();
     return true;
   }
@@ -2640,9 +2649,10 @@ namespace nvhttp {
         if (named_cert_p->uuid == uuid) {
           const bool was_enabled = named_cert_p->enabled;
           if (was_enabled == enabled) {
-            // Already in that state: nothing to save. (A request that also edits the settings saved it with them, so a
-            // failing second save must not report the state as undone on restart.)
-            change = {.applied = true, .saved = true};
+            // Already in that state. When everything is saved, so is the state, and there is nothing to save (a request
+            // that also edits the settings saved it with them). Otherwise the state may be an unsaved disable: retry
+            // the save rather than confirm what a restart would undo.
+            change = {.applied = true, .saved = !client_state_unsaved || save_state()};
             cert = named_cert_p->cert;
             break;
           }
@@ -2714,6 +2724,7 @@ namespace nvhttp {
       client_root = {};
       cert_chain.clear();
       pending_unpairs.clear();
+      client_state_unsaved = false;
     }
 
     std::string add_client(const std::string &name, std::string cert, bool enabled) {

@@ -847,9 +847,12 @@ describe('theme without browser storage', () => {
     } finally {
       setItem.mockRestore()
     }
-    // Once storage works again, it holds the choice.
+    // Once storage works again, it holds the choice, and the tab reads it from there again (a change from another tab
+    // shows), not from its own copy.
     document.querySelector('[data-bs-theme-value="light"]').click()
-    expect(getPreferredTheme()).toBe('light')
+    expect(localStorage.getItem('theme')).toBe('light')
+    localStorage.setItem('theme', 'nord')
+    expect(getPreferredTheme()).toBe('nord')
     localStorage.removeItem('theme')
     document.body.innerHTML = ''
   })
