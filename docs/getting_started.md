@@ -625,8 +625,11 @@ Open them only on the network you stream over. Replace `home` with that network'
 the zone admits: its interfaces, any source addresses bound to it, and for the default zone every interface not
 assigned elsewhere. The safest setup is a dedicated, non-default zone that holds only the streaming interface; check
 what it will admit after the reload with `firewall-cmd --permanent --zone=home --list-all`. NetworkManager can also
-put a connection into a zone when it comes up (a VPN, say), so check `nmcli -f NAME,connection.zone connection show`
-too.
+put a connection into a zone when it comes up (a VPN, say), so check each connection's zone too:
+
+```bash
+nmcli -t -f NAME connection show | while IFS= read -r c; do echo "$c: $(nmcli -g connection.zone connection show "$c")"; done
+```
 
 ```bash
 # firewalld (the service includes mDNS)
