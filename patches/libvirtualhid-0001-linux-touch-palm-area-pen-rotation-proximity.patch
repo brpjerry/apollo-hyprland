@@ -19,15 +19,17 @@ LizardByte/libvirtualhid dd8153df:
   client sends one.
 - A pen that leaves or is cancelled leaves proximity (BTN_TOOL_* released,
   tip lifted, held buttons released and pressed again when it returns),
-  in a frame of its own. A tool change takes the old tool out first.
+  in a frame of its own. A tool change takes the old tool out first, and
+  a tool whose release was written but not synced finishes leaving
+  before it comes back.
 - Test hooks that run a sequence of operations on a pipe-backed (or a
   fake, failing) touchscreen or pen tablet.
 ---
  src/include/libvirtualhid/types.hpp                |   8 +
- src/platform/linux/uhid_backend.cpp                | 202 ++++++++++++++++++++-
- .../include/fixtures/linux_backend_test_hooks.hpp  |  71 ++++++++
+ src/platform/linux/uhid_backend.cpp                | 226 ++++++++++++++++++++-
+ .../include/fixtures/linux_backend_test_hooks.hpp  |  71 +++++++
  tests/fixtures/linux_backend_test_hooks.cpp        |  58 ++++++
- 4 files changed, 330 insertions(+), 9 deletions(-)
+ 4 files changed, 354 insertions(+), 9 deletions(-)
 
 diff --git a/src/include/libvirtualhid/types.hpp b/src/include/libvirtualhid/types.hpp
 index 3cc6601..f24269b 100644
@@ -49,7 +51,7 @@ index 3cc6601..f24269b 100644
       * @brief Pointer transition represented by this tool state.
       */
 diff --git a/src/platform/linux/uhid_backend.cpp b/src/platform/linux/uhid_backend.cpp
-index 34d68e2..f9b62a0 100644
+index 34d68e2..7d69046 100644
 --- a/src/platform/linux/uhid_backend.cpp
 +++ b/src/platform/linux/uhid_backend.cpp
 @@ -93,6 +93,8 @@ namespace lvh::detail {
@@ -241,20 +243,17 @@ index 34d68e2..f9b62a0 100644
        }
  
        OperationStatus button(bool pressed) override {
-@@ -2278,6 +2379,12 @@ namespace lvh::detail {
+@@ -2278,6 +2379,9 @@ namespace lvh::detail {
          if (const auto status = map_output(state.viewport, true); !status.ok()) {
            return status;
          }
 +        if (state.transition == PointerTransition::leave || state.transition == PointerTransition::cancel) {
-+          if (!in_proximity_) {
-+            return OperationStatus::success();
-+          }
 +          return leave_proximity();
 +        }
          if (const auto status = update_pen_tool(state.tool); !status.ok()) {
            return status;
          }
-@@ -2293,6 +2400,9 @@ namespace lvh::detail {
+@@ -2293,6 +2397,9 @@ namespace lvh::detail {
          if (const auto status = emit_pen_tilt(state); !status.ok()) {
            return status;
          }
@@ -264,19 +263,19 @@ index 34d68e2..f9b62a0 100644
          return sync();
        }
  
-@@ -2300,6 +2410,11 @@ namespace lvh::detail {
+@@ -2300,6 +2407,11 @@ namespace lvh::detail {
          if (!is_open()) {
            return OperationStatus::failure(ErrorCode::device_closed, "uinput pen tablet is closed");
          }
 +        held_buttons_[static_cast<std::size_t>(button)] = pressed;
-+        if (!in_proximity_) {
++        if (proximity_ != Proximity::in) {
 +          // libinput ignores buttons out of proximity; the button is pressed when the tool comes in.
 +          return OperationStatus::success();
 +        }
          if (const auto status = emit_event(EV_KEY, static_cast<std::uint16_t>(pen_button_to_linux(button)), pressed ? 1 : 0); !status.ok()) {
            return status;
          }
-@@ -2323,17 +2438,83 @@ namespace lvh::detail {
+@@ -2323,17 +2435,101 @@ namespace lvh::detail {
          return emit_event(EV_KEY, static_cast<std::uint16_t>(tool_code), value);
        }
  
@@ -284,29 +283,36 @@ index 34d68e2..f9b62a0 100644
 -        if (tool == PenToolType::unchanged || tool == last_tool_) {
 +      OperationStatus update_pen_tool(PenToolType requested_tool) {
 +        const auto tool = requested_tool == PenToolType::unchanged ? last_tool_ : requested_tool;
-+        if (tool == PenToolType::unchanged || (in_proximity_ && tool == last_tool_)) {
++        if (tool == PenToolType::unchanged || (proximity_ == Proximity::in && tool == last_tool_)) {
            return OperationStatus::success();
          }
-+        if (in_proximity_) {
-+          // libinput needs the old tool out of proximity, in its own frame, before the new one comes in.
-+          if (const auto status = leave_proximity(); !status.ok()) {
-+            return status;
-+          }
++        // libinput needs the old tool out of proximity, in its own frame, before the new one comes in. That includes
++        // the same tool whose way out was written but not synced: its release and return must not share a frame.
++        if (const auto status = leave_proximity(); !status.ok()) {
++          return status;
 +        }
          if (const auto status = emit_pen_tool(tool, 1); !status.ok()) {
            return status;
          }
 +        last_tool_ = tool;
-+        in_proximity_ = true;
++        proximity_ = Proximity::in;
 +        return emit_held_buttons(1);
 +      }
 +
 +      /**
 +       * @brief Lift the tip and take the tool out of proximity, releasing its buttons on the device.
++       * @details Does nothing when the tool is out. A tool whose release was written but not synced only needs the
++       *          SYN_REPORT.
 +       *
-+       * @return Status of the whole proximity-out frame; the tool stays in proximity unless the frame was sent.
++       * @return Status of the whole proximity-out frame.
 +       */
 +      OperationStatus leave_proximity() {
++        if (proximity_ == Proximity::out) {
++          return OperationStatus::success();
++        }
++        if (proximity_ == Proximity::pending_out) {
++          return finish_leaving();
++        }
 +        if (const auto status = emit_event(EV_KEY, BTN_TOUCH, 0); !status.ok()) {
 +          return status;
 +        }
@@ -321,10 +327,21 @@ index 34d68e2..f9b62a0 100644
            return status;
          }
 -        last_tool_ = tool;
++        // The device has the release now; only the frame's end is missing until the sync succeeds.
++        proximity_ = Proximity::pending_out;
++        return finish_leaving();
++      }
++
++      /**
++       * @brief End the proximity-out frame.
++       *
++       * @return Sync status; the tool is out once it succeeds.
++       */
++      OperationStatus finish_leaving() {
 +        if (const auto status = sync(); !status.ok()) {
 +          return status;
 +        }
-+        in_proximity_ = false;
++        proximity_ = Proximity::out;
 +        return OperationStatus::success();
 +      }
 +
@@ -363,11 +380,20 @@ index 34d68e2..f9b62a0 100644
          return OperationStatus::success();
        }
  
-@@ -2379,6 +2560,9 @@ namespace lvh::detail {
+@@ -2379,6 +2575,18 @@ namespace lvh::detail {
  
        std::string device_name_;
        PenToolType last_tool_ = PenToolType::unchanged;
-+      bool in_proximity_ = false;
++      /**
++       * @brief Where the tool is.
++       */
++      enum class Proximity : std::uint8_t {
++        out,  ///< Out of proximity.
++        in,  ///< In proximity.
++        pending_out,  ///< Release written, its SYN_REPORT not yet.
++      };
++
++      Proximity proximity_ = Proximity::out;
 +      bool rotation_sent_ = false;  ///< Whether ABS_Z has been written.
 +      std::array<bool, 3> held_buttons_ {};  ///< Indexed by PenButton.
      };

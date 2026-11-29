@@ -14,12 +14,14 @@
 
   // standard includes
   #include <algorithm>
+  #include <cstddef>
   #include <cstdint>
   #include <optional>
   #include <vector>
 
   // platform includes
   #include <linux/input.h>
+  #include <unistd.h>
 
   // lib includes
   #include <fixtures/linux_backend_test_hooks.hpp>
@@ -439,36 +441,74 @@ TEST(VirtualHidUinputDevicesTest, ButtonPressedOutOfProximityGoesToTheNextTool) 
   EXPECT_GT(find(f[2], EV_KEY, BTN_STYLUS, 1), eraser_in);
 }
 
-// Bugs caught: 0, False positives: 0
+// Bugs caught: 0, False positives: 1
 TEST(VirtualHidUinputDevicesTest, FailedProximityOutIsSentAgain) {
   using enum lvh::PenToolType;
   using enum lvh::PointerTransition;
-  // The write that fails is the SYN_REPORT ending the first leave's frame.
   const auto clean = lvh::detail::test::linux_uinput_pen_tablet_steps_fake({tool_step(pen), tool_step(pen, leave)}, -1);
   ASSERT_FALSE(clean.events.empty());
   ASSERT_EQ(clean.events.back().type, EV_SYN);
+  ASSERT_EQ(clean.events[clean.events.size() - 2].code, BTN_TOOL_PEN);
   const auto failing_sync = static_cast<int>(clean.events.size());
 
-  const auto result = lvh::detail::test::linux_uinput_pen_tablet_steps_fake({tool_step(pen), tool_step(pen, leave), tool_step(pen, leave)}, failing_sync);
+  // The tool's release fails: still in proximity, so the second leave sends the whole frame again.
+  auto result = lvh::detail::test::linux_uinput_pen_tablet_steps_fake({tool_step(pen), tool_step(pen, leave), tool_step(pen, leave)}, failing_sync - 1);
   ASSERT_EQ(result.statuses.size(), 3u);
   EXPECT_TRUE(result.statuses[0].ok());
   EXPECT_FALSE(result.statuses[1].ok());
-  // Still in proximity, so the second leave sends the whole frame again.
   EXPECT_TRUE(result.statuses[2].ok()) << result.statuses[2].message();
-  ASSERT_GT(result.events.size(), clean.events.size());
-  const std::vector retried(result.events.begin() + failing_sync - 1, result.events.end());
-  const auto f = frames(retried);
+  auto f = frames({result.events.begin() + failing_sync - 2, result.events.end()});
   ASSERT_EQ(f.size(), 1u);
   EXPECT_GE(find(f[0], EV_KEY, BTN_TOOL_PEN, 0), 0);
+
+  // Only its SYN_REPORT fails: the device has the release, so the second leave only ends the frame.
+  result = lvh::detail::test::linux_uinput_pen_tablet_steps_fake({tool_step(pen), tool_step(pen, leave), tool_step(pen, leave)}, failing_sync);
+  ASSERT_EQ(result.statuses.size(), 3u);
+  EXPECT_FALSE(result.statuses[1].ok());
+  EXPECT_TRUE(result.statuses[2].ok()) << result.statuses[2].message();
+  f = frames({result.events.begin() + failing_sync - 1, result.events.end()});
+  ASSERT_EQ(f.size(), 1u);
+  EXPECT_TRUE(f[0].empty());
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(VirtualHidUinputDevicesTest, PenComingBackAfterAnUnsyncedLeaveEntersAgain) {
+  using enum lvh::PenToolType;
+  using enum lvh::PointerTransition;
+  // The write that fails is the SYN_REPORT ending the leave's frame; the release before it was written.
+  const auto clean = lvh::detail::test::linux_uinput_pen_tablet_steps_fake({tool_step(pen), tool_step(pen, leave)}, -1);
+  const auto failing_sync = static_cast<int>(clean.events.size());
+
+  const auto result = lvh::detail::test::linux_uinput_pen_tablet_steps_fake(
+    {
+      tool_step(pen),
+      tool_step(pen, leave),
+      button_step(lvh::PenButton::primary, true),
+      tool_step(pen),
+    },
+    failing_sync
+  );
+  ASSERT_EQ(result.statuses.size(), 4u);
+  EXPECT_FALSE(result.statuses[1].ok());
+  EXPECT_TRUE(result.statuses[2].ok());
+  EXPECT_TRUE(result.statuses[3].ok()) << result.statuses[3].message();
+  const std::vector after_failure(result.events.begin() + failing_sync - 1, result.events.end());
+  const auto f = frames(after_failure);
+  // The leave's frame is ended on its own, then the same pen comes back in, with the button pressed while it was
+  // leaving.
+  ASSERT_EQ(f.size(), 2u);
+  EXPECT_TRUE(f[0].empty());
+  const auto tool_in = find(f[1], EV_KEY, BTN_TOOL_PEN, 1);
+  ASSERT_GE(tool_in, 0);
+  EXPECT_GT(find(f[1], EV_KEY, BTN_STYLUS, 1), tool_in);
 }
 
 // Bugs caught: 0, False positives: 0
 TEST(VirtualHidUinputDevicesTest, SequenceThatFillsThePipeFails) {
-  // More events than the pipe holds: the device reports the failed write instead of blocking the test.
-  std::vector<lvh::detail::test::LinuxPenStep> steps;
-  for (auto i = 0; i < 4000; ++i) {
-    steps.push_back(tool_step(lvh::PenToolType::pen, lvh::PointerTransition::update, 0.5F, static_cast<float>(i % 360)));
-  }
+  // More events than the pipe holds: the device reports the failed write instead of blocking the test. A pipe
+  // holds 16 pages by default, and every update writes at least its SYN_REPORT.
+  const auto pipe_bytes = 16 * static_cast<std::size_t>(::getpagesize());
+  const std::vector steps(pipe_bytes / sizeof(input_event) + 1, tool_step(lvh::PenToolType::pen));
   const auto result = lvh::detail::test::linux_uinput_pen_tablet_steps_pipe(steps);
   EXPECT_FALSE(result.status.ok());
 }
