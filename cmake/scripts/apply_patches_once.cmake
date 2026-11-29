@@ -6,6 +6,7 @@
 # patches applied" (reversing patches k..1 succeeds on a scratch copy of the patched files), then applies the rest.
 # A partly applied patch or a different patch set matches no k and fails to apply, which stops the configure; an
 # interrupted run, a restored checkout or a leftover stamp can't certify the wrong sources.
+# In a git checkout the tree is instead made exactly HEAD plus the patches (see below).
 # Run from the source directory as:
 #   cmake -DPATCH_FILES="a.patch|b.patch" -P apply_patches_once.cmake
 # (package-lock.cmake also passes PATCH_SET, the patch digests, only so that the CPM source cache key changes with
@@ -31,6 +32,92 @@ list(REMOVE_DUPLICATES _files)
 
 string(RANDOM LENGTH 12 _suffix)
 set(_scratch "${CMAKE_CURRENT_BINARY_DIR}/.apollo-patch-check-${_suffix}")
+
+# A git checkout (what CPM fetches) is made exactly HEAD plus these patches. Reversing the patches (below) cannot see a
+# hunk that an edited patch dropped, so the expected files are built from HEAD and compared: every file the patches
+# touch and every tracked file the tree has changed. Only files that differ are written, so an unchanged tree keeps
+# its timestamps and nothing is rebuilt. Untracked files are left alone (the dependency may generate some).
+find_program(GIT_EXECUTABLE git)
+set(_git_tree FALSE)
+if(GIT_EXECUTABLE)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse --show-toplevel
+            OUTPUT_VARIABLE _top RESULT_VARIABLE _result OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    if(_result EQUAL 0)
+        file(REAL_PATH "${_top}" _top)
+        file(REAL_PATH "${CMAKE_CURRENT_SOURCE_DIR}" _here)
+        # Not a checkout of its own (e.g. an unpacked copy inside another repository): use the reverse check.
+        if(_top STREQUAL _here)
+            set(_git_tree TRUE)
+        endif()
+    endif()
+endif()
+
+if(_git_tree)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" diff --name-only --ignore-submodules=all HEAD
+            OUTPUT_VARIABLE _changed RESULT_VARIABLE _result)
+    if(NOT _result EQUAL 0)
+        message(FATAL_ERROR "git diff failed in ${CMAKE_CURRENT_SOURCE_DIR}")
+    endif()
+    string(REPLACE "\n" ";" _changed "${_changed}")
+    set(_candidates ${_files} ${_changed})
+    list(REMOVE_ITEM _candidates "")
+    list(REMOVE_DUPLICATES _candidates)
+
+    file(REMOVE_RECURSE "${_scratch}")
+    file(MAKE_DIRECTORY "${_scratch}")
+    foreach(_file IN LISTS _candidates)
+        execute_process(COMMAND "${GIT_EXECUTABLE}" cat-file -e "HEAD:${_file}" RESULT_VARIABLE _result ERROR_QUIET)
+        if(_result EQUAL 0)
+            get_filename_component(_dir "${_scratch}/${_file}" DIRECTORY)
+            file(MAKE_DIRECTORY "${_dir}")
+            execute_process(COMMAND "${GIT_EXECUTABLE}" show "HEAD:${_file}"
+                    OUTPUT_FILE "${_scratch}/${_file}" RESULT_VARIABLE _result)
+            if(NOT _result EQUAL 0)
+                message(FATAL_ERROR "git show HEAD:${_file} failed in ${CMAKE_CURRENT_SOURCE_DIR}")
+            endif()
+        endif()
+    endforeach()
+    foreach(_patch IN LISTS _patches)
+        execute_process(COMMAND "${PATCH_EXECUTABLE}" -p1 --forward --no-backup-if-mismatch --silent -i "${_patch}"
+                WORKING_DIRECTORY "${_scratch}" RESULT_VARIABLE _result)
+        if(NOT _result EQUAL 0)
+            file(REMOVE_RECURSE "${_scratch}")
+            message(FATAL_ERROR "${_patch} does not apply to the checked out commit; regenerate it.")
+        endif()
+    endforeach()
+
+    set(_written 0)
+    foreach(_file IN LISTS _candidates)
+        set(_expected "${_scratch}/${_file}")
+        set(_actual "${CMAKE_CURRENT_SOURCE_DIR}/${_file}")
+        if(EXISTS "${_expected}")
+            set(_same FALSE)
+            if(EXISTS "${_actual}")
+                file(SHA256 "${_expected}" _expected_hash)
+                file(SHA256 "${_actual}" _actual_hash)
+                if(_expected_hash STREQUAL _actual_hash)
+                    set(_same TRUE)
+                endif()
+            endif()
+            if(NOT _same)
+                file(COPY_FILE "${_expected}" "${_actual}")
+                math(EXPR _written "${_written} + 1")
+            endif()
+        elseif(EXISTS "${_actual}")
+            # A patch deletes it.
+            file(REMOVE "${_actual}")
+            math(EXPR _written "${_written} + 1")
+        endif()
+    endforeach()
+    file(REMOVE_RECURSE "${_scratch}")
+    file(REMOVE ".apollo-patches-applied")
+    if(_written EQUAL 0)
+        message(STATUS "Patches already applied")
+    else()
+        message(STATUS "Patched ${_written} file(s) to HEAD plus ${_count} patch(es)")
+    endif()
+    return()
+endif()
 
 # Whether reversing patches k..1, in that order, succeeds on a copy of the touched files.
 function(first_patches_applied k result)
