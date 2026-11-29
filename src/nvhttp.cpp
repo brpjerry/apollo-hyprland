@@ -1319,22 +1319,38 @@ namespace nvhttp {
       return true;
     }
 
+    // This request's session, or end() (with the reply set) once it expired or was replaced. Needs the session lock.
+    const auto find_session_locked = [&]() {
+      expire_pair_sessions_unlocked(std::chrono::steady_clock::now());
+      auto it = map_id_sess.find(unique_id);
+      if (it == map_id_sess.end() || it->second.async_insert_pin.id != pairing_id) {
+        tree.put("root.paired", 0);
+        tree.put("root.<xmlattr>.status_code", 408);
+        tree.put("root.<xmlattr>.status_message", "Pairing session expired");
+        return map_id_sess.end();
+      }
+      return it;
+    };
+
     std::string pin;
     if (pin_stdin) {
       // The console prompt can wait forever: it is read without the session lock. One prompt at a time, whichever
-      // server it is for.
+      // server it is for; a request that waited for the console may have expired meanwhile, and must not take the
+      // operator's next PIN.
       std::lock_guard prompt {console_pin_mutex()};
+      {
+        std::scoped_lock lock {map_id_sess_mutex()};
+        if (find_session_locked() == map_id_sess.end()) {
+          return false;
+        }
+      }
       std::cout << "Please insert pin: "sv;
       std::getline(std::cin, pin);
     }
 
     std::scoped_lock lock {map_id_sess_mutex()};
-    expire_pair_sessions_unlocked(std::chrono::steady_clock::now());
-    const auto sess_it = map_id_sess.find(unique_id);
-    if (sess_it == map_id_sess.end() || sess_it->second.async_insert_pin.id != pairing_id) {
-      tree.put("root.paired", 0);
-      tree.put("root.<xmlattr>.status_code", 408);
-      tree.put("root.<xmlattr>.status_message", "Pairing session expired");
+    const auto sess_it = find_session_locked();
+    if (sess_it == map_id_sess.end()) {
       return false;
     }
 
