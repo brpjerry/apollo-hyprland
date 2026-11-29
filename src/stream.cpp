@@ -984,8 +984,13 @@ namespace stream {
   }  // namespace fec
 
   std::pair<std::int64_t, std::int64_t> merge_ref_frame_invalidation(const std::optional<std::pair<std::int64_t, std::int64_t>> &pending, std::pair<std::int64_t, std::int64_t> report) {
-    if (!pending) {
+    // A reversed range can't be invalidated, and merged it would look valid. Kept as it is, the encoder answers it
+    // with an IDR frame, which covers the other report's loss too.
+    if (!pending || report.first > report.second) {
       return report;
+    }
+    if (pending->first > pending->second) {
+      return *pending;
     }
     return {std::min(pending->first, report.first), std::max(pending->second, report.second)};
   }

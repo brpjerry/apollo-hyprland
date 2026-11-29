@@ -63,6 +63,9 @@ TEST(StreamRefFrameInvalidationTests, ASecondLossReportKeepsTheFirstPendingRange
   EXPECT_EQ(stream::merge_ref_frame_invalidation(std::nullopt, {10, 12}), (std::pair<std::int64_t, std::int64_t> {10, 12}));
   // Frames 10-12 still wait for the encoder when 20-21 are reported lost too: both must be invalidated.
   EXPECT_EQ(stream::merge_ref_frame_invalidation(std::pair<std::int64_t, std::int64_t> {10, 12}, {20, 21}), (std::pair<std::int64_t, std::int64_t> {10, 21}));
+  // A reversed (invalid) report must not be hidden in a valid-looking range: the encoder answers it with an IDR frame.
+  EXPECT_EQ(stream::merge_ref_frame_invalidation(std::pair<std::int64_t, std::int64_t> {10, 10}, {11, 10}), (std::pair<std::int64_t, std::int64_t> {11, 10}));
+  EXPECT_EQ(stream::merge_ref_frame_invalidation(std::pair<std::int64_t, std::int64_t> {11, 10}, {10, 10}), (std::pair<std::int64_t, std::int64_t> {11, 10}));
   // Reports can arrive out of order.
   EXPECT_EQ(stream::merge_ref_frame_invalidation(std::pair<std::int64_t, std::int64_t> {20, 21}, {10, 12}), (std::pair<std::int64_t, std::int64_t> {10, 21}));
 }

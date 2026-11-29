@@ -339,7 +339,7 @@ TEST_F(NvencCudaTest, AFailedInvalidationIsNotRememberedAsDone) {
 }
 
 // Bugs caught: 0, False positives: 0
-TEST_F(NvencCudaTest, AnInvalidRangeGetsAnIdrFrameInsteadOfARecoveryFrame) {
+TEST_F(NvencCudaTest, RejectsFutureAndReversedInvalidationRanges) {
   const auto client = hevc_client();
   fake_nvenc_cuda_t encoder {test_surface()};
   ASSERT_TRUE(encoder.create_encoder({}, client, video::colorspace_from_client_config(client, false), platf::pix_fmt_e::nv12));

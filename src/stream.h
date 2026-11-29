@@ -27,7 +27,8 @@ namespace stream {
   /**
    * @brief Combine a client's report of lost frames with a report the encoder has not picked up yet.
    * @details The encoder takes one pending range: a newer report replacing an older one would leave the older losses
-   *          referenced. The encoder falls back to an IDR frame when the merged range is too large.
+   *          referenced. The encoder falls back to an IDR frame when the merged range is too large. A reversed range
+   *          stays reversed, so that the encoder answers it with an IDR frame instead of a recovery frame.
    *
    * @param pending Range still waiting for the encoder, if any.
    * @param report First and last lost frame of the new report.
