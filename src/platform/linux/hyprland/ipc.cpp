@@ -149,6 +149,7 @@ namespace hyprland {
       sockaddr_un addr {};
       if (native.size() >= sizeof(addr.sun_path)) {
         BOOST_LOG(debug) << "Hyprland: socket path too long: "sv << native;
+        errno = ENAMETOOLONG;
         return -1;
       }
       addr.sun_family = AF_UNIX;

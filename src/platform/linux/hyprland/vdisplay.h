@@ -154,7 +154,8 @@ namespace hyprland {
     /**
      * @brief Remove `APOLLO-xxxxxxxx` outputs that this process does not own and whose recorded owner process
      * is no longer running, and outputs of ended sessions that remove() could not take away.
-     * @param only_if_pending Do nothing unless an ended session's output is still waiting to be removed.
+     * @param only_if_pending Only retry owner-file releases that failed and the removal of ended sessions' outputs
+     *        (no request to Hyprland unless one of those is pending). Runs before returning, on the caller's thread.
      */
     void cleanup_stale(bool only_if_pending = false);
 

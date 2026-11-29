@@ -908,8 +908,17 @@ TEST(HyprlandVdisplayTest, PendingOnlyCleanupRetriesEndedSessionsAndNothingElse)
 
 // Bugs caught: 0, False positives: 0
 TEST(HyprlandVdisplayTest, RequestedPendingCleanupRunsOnTheWorker) {
-  // A cached app list only asks; the retry, which may wait for Hyprland, happens on the backend's own thread.
+  // A cached app list only asks; the retry, which may wait for Hyprland, happens on the backend's own thread. The
+  // removal is held until the request has returned: done on the caller's thread, the request would not return.
+  std::atomic<bool> request_returned {false};
   fake_hyprland_t hypr;
+  hypr.on_request = [&](const std::string &req) {
+    if (req.starts_with("/output remove") && hypr.fail_removes == 0) {
+      EXPECT_TRUE(eventually([&]() {
+        return request_returned.load();
+      }));
+    }
+  };
   hyprland::vdisplay_t vd {hypr.options()};
   ASSERT_EQ(vd.init(), status_e::ok);
   hypr.wait_for_listener();
@@ -918,6 +927,7 @@ TEST(HyprlandVdisplayTest, RequestedPendingCleanupRunsOnTheWorker) {
   EXPECT_FALSE(vd.remove(client_identity()));
 
   vd.request_pending_cleanup();
+  request_returned = true;
   EXPECT_TRUE(eventually([&]() {
     return !hypr.monitor(client_output);
   }));
@@ -934,31 +944,32 @@ TEST(HyprlandVdisplayTest, OwnerFileWhoseReleaseCouldNotLockIsReleasedLater) {
   hypr.wait_for_listener();
   ASSERT_EQ(vd.create(client_identity(), "Living Room", {1280, 720, 60000}), client_output);
 
-  // The state lock cannot be opened while the display goes: its claim would keep the name taken until exit.
+  // The state lock cannot be opened while the display goes (a directory is in its place, which even root cannot open
+  // for writing): its claim would keep the name taken until exit.
   const auto lock = hypr.state_dir() / ".lock";
-  fs::permissions(lock, fs::perms::none);
+  ASSERT_TRUE(fs::remove(lock));
+  ASSERT_TRUE(fs::create_directory(lock));
   EXPECT_TRUE(vd.remove(client_identity()));
   EXPECT_EQ(owner_pid(hypr.state_dir() / client_output), ::getpid());
 
-  fs::permissions(lock, fs::perms::owner_read | fs::perms::owner_write);
+  ASSERT_TRUE(fs::remove(lock));
   vd.cleanup_stale(true);
   EXPECT_FALSE(fs::exists(hypr.state_dir() / client_output));
 }
 
 // Bugs caught: 0, False positives: 0
 TEST(HyprlandVdisplayTest, ClaimThatCannotOpenTheOwnerFileLeavesIt) {
-  // An owner file this process can neither read nor write may be another instance's live claim.
+  // An owner file this process can neither read nor write may be another instance's live claim. A directory in its
+  // place cannot be opened for writing, even by root; removing it by mistake would delete the (empty) directory.
   fake_hyprland_t hypr;
   hyprland::vdisplay_t vd {hypr.options()};
   ASSERT_EQ(vd.init(), status_e::ok);
   hypr.wait_for_listener();
   const auto owner_file = hypr.state_dir() / client_output;
-  write_owner(hypr.state_dir(), client_output, ::getppid());
-  fs::permissions(owner_file, fs::perms::none);
+  ASSERT_TRUE(fs::create_directories(owner_file));
   EXPECT_EQ(vd.create(client_identity(), "Living Room", {1280, 720, 60000}), "");
   EXPECT_EQ(hypr.count_requests("/output create"), 0u);
-  EXPECT_TRUE(fs::exists(owner_file));
-  fs::permissions(owner_file, fs::perms::owner_read | fs::perms::owner_write);
+  EXPECT_TRUE(fs::is_directory(owner_file));
 }
 
 // Bugs caught: 0, False positives: 0

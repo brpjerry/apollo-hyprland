@@ -25,6 +25,7 @@
   // local includes
   #include <src/config.h>
   #include <src/platform/linux/command.h>
+  #include <src/utility.h>
 
 namespace {
   namespace fs = std::filesystem;
@@ -295,8 +296,14 @@ TEST(LinuxCommandTest, RelativePathEntriesAreRelativeToTheWorkingDirectory) {
   EXPECT_EQ(tools.run(false, "start-game", work.string(), {{"PATH", "bin"}}), 6);
   // Only the game's bin directory has it.
   EXPECT_EQ(tools.run(false, "start-game", tools.tmp.path.string(), {{"PATH", "bin"}}), -1);
-  // A relative working directory is relative to Apollo's; the program is not looked up again from inside it.
-  EXPECT_EQ(tools.run(false, "start-game", fs::relative(work).string(), {{"PATH", "bin"}}), 6);
+  // A relative working directory is relative to Apollo's; the program is not looked up again from inside it (from
+  // the fixture root, `game/bin/start-game` would be looked for in game/game/bin).
+  const auto original_dir = fs::current_path();
+  const auto restore_dir = util::fail_guard([&]() {
+    fs::current_path(original_dir);
+  });
+  fs::current_path(tools.tmp.path);
+  EXPECT_EQ(tools.run(false, "start-game", "game", {{"PATH", "bin"}}), 6);
 }
 
 // Bugs caught: 0, False positives: 0
