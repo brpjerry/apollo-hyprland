@@ -19,12 +19,12 @@ string(REPLACE "|" ";" _patches "${PATCH_FILES}")
 list(LENGTH _patches _count)
 set(_refetch "Delete the source and populate directories under _deps (or the CPM cache entry) so it is fetched again.")
 
-# Files the patches touch (their "+++ b/<path>" lines).
+# Files the patches touch: both sides of their file headers, so a file a patch deletes ("+++ /dev/null") is included.
 set(_files "")
 foreach(_patch IN LISTS _patches)
-    file(STRINGS "${_patch}" _targets REGEX "^\\+\\+\\+ b/")
+    file(STRINGS "${_patch}" _targets REGEX "^(--- a/|\\+\\+\\+ b/)")
     foreach(_target IN LISTS _targets)
-        string(REGEX REPLACE "^\\+\\+\\+ b/([^\t]*).*$" "\\1" _target "${_target}")
+        string(REGEX REPLACE "^(--- a/|\\+\\+\\+ b/)([^\t]*).*$" "\\2" _target "${_target}")
         list(APPEND _files "${_target}")
     endforeach()
 endforeach()
@@ -33,10 +33,12 @@ list(REMOVE_DUPLICATES _files)
 string(RANDOM LENGTH 12 _suffix)
 set(_scratch "${CMAKE_CURRENT_BINARY_DIR}/.apollo-patch-check-${_suffix}")
 
-# A git checkout (what CPM fetches) is made exactly HEAD plus these patches. Reversing the patches (below) cannot see a
-# hunk that an edited patch dropped, so the expected files are built from HEAD and compared: every file the patches
-# touch and every tracked file the tree has changed. Only files that differ are written, so an unchanged tree keeps
-# its timestamps and nothing is rebuilt. Untracked files are left alone (the dependency may generate some).
+# In a git checkout (what CPM fetches) the files the patches touch are made exactly HEAD plus these patches. Reversing
+# the patches (below) cannot see a hunk that an edited patch dropped, so the expected files are built from HEAD and
+# compared. Only files that differ are written, so an unchanged tree keeps its timestamps and nothing is rebuilt; the
+# old contents of a file that is written are kept in <source>-apollo-patch-backup/, in case they were local work.
+# Tracked changes in any other file are never touched: the configure stops instead, since they may be local work (or a
+# file an edited patch no longer touches at all). Untracked files are left alone (the dependency may generate some).
 find_program(GIT_EXECUTABLE git)
 set(_git_tree FALSE)
 if(GIT_EXECUTABLE)
@@ -53,15 +55,23 @@ if(GIT_EXECUTABLE)
 endif()
 
 if(_git_tree)
-    execute_process(COMMAND "${GIT_EXECUTABLE}" diff --name-only --ignore-submodules=all HEAD
-            OUTPUT_VARIABLE _changed RESULT_VARIABLE _result)
+    set(_exclusions "")
+    foreach(_file IN LISTS _files)
+        list(APPEND _exclusions ":(exclude,literal)${_file}")
+    endforeach()
+    execute_process(COMMAND "${GIT_EXECUTABLE}" diff --name-only --ignore-submodules=all HEAD -- . ${_exclusions}
+            OUTPUT_VARIABLE _outside RESULT_VARIABLE _result)
     if(NOT _result EQUAL 0)
         message(FATAL_ERROR "git diff failed in ${CMAKE_CURRENT_SOURCE_DIR}")
     endif()
-    string(REPLACE "\n" ";" _changed "${_changed}")
-    set(_candidates ${_files} ${_changed})
-    list(REMOVE_ITEM _candidates "")
-    list(REMOVE_DUPLICATES _candidates)
+    string(STRIP "${_outside}" _outside)
+    if(NOT _outside STREQUAL "")
+        string(REPLACE "\n" ", " _outside "${_outside}")
+        message(FATAL_ERROR "${CMAKE_CURRENT_SOURCE_DIR} has changes outside the files its patches touch (${_outside}): "
+                "local work, or a file an earlier version of a patch changed. They were left as they are. Stash or "
+                "revert them there (git stash) and configure again. Or: ${_refetch}")
+    endif()
+    set(_candidates ${_files})
 
     file(REMOVE_RECURSE "${_scratch}")
     file(MAKE_DIRECTORY "${_scratch}")
@@ -86,6 +96,23 @@ if(_git_tree)
         endif()
     endforeach()
 
+    string(TIMESTAMP _stamp "%Y%m%d-%H%M%S")
+    set(_backup "${CMAKE_CURRENT_SOURCE_DIR}-apollo-patch-backup/${_stamp}")
+    set(_backed_up 0)
+    # Keep a copy of a file about to be replaced, unless it is HEAD's (a fresh checkout).
+    function(back_up file)
+        execute_process(COMMAND "${GIT_EXECUTABLE}" hash-object -- "${file}" OUTPUT_VARIABLE _have
+                OUTPUT_STRIP_TRAILING_WHITESPACE)
+        execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse -q --verify "HEAD:${file}" OUTPUT_VARIABLE _head
+                OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+        if(NOT _have STREQUAL _head)
+            get_filename_component(_dir "${_backup}/${file}" DIRECTORY)
+            file(MAKE_DIRECTORY "${_dir}")
+            file(COPY_FILE "${CMAKE_CURRENT_SOURCE_DIR}/${file}" "${_backup}/${file}")
+            math(EXPR _count_up "${_backed_up} + 1")
+            set(_backed_up ${_count_up} PARENT_SCOPE)
+        endif()
+    endfunction()
     set(_written 0)
     foreach(_file IN LISTS _candidates)
         set(_expected "${_scratch}/${_file}")
@@ -100,11 +127,15 @@ if(_git_tree)
                 endif()
             endif()
             if(NOT _same)
+                if(EXISTS "${_actual}")
+                    back_up("${_file}")
+                endif()
                 file(COPY_FILE "${_expected}" "${_actual}")
                 math(EXPR _written "${_written} + 1")
             endif()
         elseif(EXISTS "${_actual}")
             # A patch deletes it.
+            back_up("${_file}")
             file(REMOVE "${_actual}")
             math(EXPR _written "${_written} + 1")
         endif()
@@ -115,6 +146,9 @@ if(_git_tree)
         message(STATUS "Patches already applied")
     else()
         message(STATUS "Patched ${_written} file(s) to HEAD plus ${_count} patch(es)")
+        if(_backed_up GREATER 0)
+            message(STATUS "Kept the replaced contents of ${_backed_up} file(s) in ${_backup}")
+        endif()
     endif()
     return()
 endif()
