@@ -350,6 +350,7 @@ protected:
     server->resource["^/api/apps$"]["POST"] = confighttp::saveApp;
     server->resource["^/api/apps/reorder$"]["POST"] = confighttp::reorderApps;
     server->resource["^/api/clients/update$"]["POST"] = confighttp::updateClient;
+    server->resource["^/api/clients/retry-unpairs$"]["POST"] = confighttp::retryUnpairs;
     server->resource["^/password-test$"]["POST"] = confighttp::savePassword;
     server->resource["^/login-test$"]["POST"] = confighttp::login;
     server->resource["^/logout-test$"]["POST"] = confighttp::logout;
@@ -2470,7 +2471,10 @@ TEST_F(ConfigHttpTest, ReorderSaysWhetherEveryAppIsAtItsSubmittedPosition) {
   write_apps();
   EXPECT_EQ(reorder(json::array({"b", "a"})).at("order_matched"), true);
   write_apps();
-  EXPECT_EQ(reorder(json::array({"b", "gone", "a"})).at("order_matched"), false);
+  const auto partly = reorder(json::array({"b", "gone", "a"}));
+  EXPECT_EQ(partly.at("order_matched"), false);
+  // The apps the server still has, for a Web UI that can't reload the list.
+  EXPECT_EQ(partly.at("matched_uuids"), json::array({"b", "a"}));
   std::ifstream file(config::stream.file_apps);
   const auto saved = json::parse(file).at("apps");
   EXPECT_EQ(saved.at(0).at("uuid"), "b");
@@ -2487,6 +2491,13 @@ TEST_F(ConfigHttpTest, AToggleOfAnUnknownClientReportsNoSettingsChange) {
   EXPECT_EQ(body.at("status"), false);
   EXPECT_FALSE(body.value("applied", false));
   EXPECT_EQ(body.at("error"), "Paired client not found");
+}
+
+// Bugs caught: 0, False positives: 0
+TEST_F(ConfigHttpTest, RetryingUnpairsWithNothingPendingSucceeds) {
+  const auto response = client->request("POST", "/api/clients/retry-unpairs", "{}", authenticated_json_headers());
+  ASSERT_EQ(response->status_code, "200 OK");
+  EXPECT_EQ(nlohmann::json::parse(response->content.string()).at("status"), true);
 }
 
 // Bugs caught: 0, False positives: 0

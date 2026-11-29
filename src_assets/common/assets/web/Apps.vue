@@ -108,7 +108,8 @@
                 <circle-stop :size="16" class="icon"></circle-stop>
               </button>
               <a v-else-if="app.uuid" class="btn btn-sm btn-success" :class="{ disabled: actionDisabled }"
-                 :href="launchLink(app)" :title="$t('apps.launch')" @click.prevent="launchApp(app)">
+                 :href="actionDisabled ? undefined : launchLink(app)" :aria-disabled="actionDisabled"
+                 :title="$t('apps.launch')" @click.prevent="launchApp(app)">
                 <play :size="16" class="icon"></play>
               </a>
               <button class="btn btn-sm btn-danger" @click="showDeleteModal(index)" :disabled="actionDisabled">
@@ -1119,7 +1120,10 @@
        */
       coverUrl(app, index) {
         const position = app.uuid ? this.savedPositions?.get(app.uuid) : undefined;
-        return `/api/covers/${position ?? index}`;
+        // The UUID only makes the URL differ when another app takes the position, so the browser doesn't reuse the
+        // image it loaded for the previous app there; the server ignores it.
+        const url = `/api/covers/${position ?? index}`;
+        return app.uuid ? `${url}?uuid=${encodeURIComponent(app.uuid)}` : url;
       },
       isRunning(app) {
         return !!app.uuid && app.uuid === this.currentApp;
@@ -1147,6 +1151,10 @@
        * @return {Promise<void>} Completion of the launch.
        */
       async launchApp(app) {
+        // The link can still be activated from the keyboard while another action runs.
+        if (this.actionDisabled) {
+          return;
+        }
         const isLocalHost = ['localhost', '127.0.0.1', '[::1]'].includes(globalThis.location.hostname);
         if (!isLocalHost && globalThis.confirm(this.$t('apps.launch_local_client'))) {
           globalThis.location.assign(this.launchLink(app));
@@ -1304,6 +1312,11 @@
           } else {
             const result = await Promise.resolve().then(() => r.json()).catch(() => null);
             this.savedPositions = result?.order_matched === true ? new Map(order.map((uuid, index) => [uuid, index])) : null;
+            if (Array.isArray(result?.matched_uuids)) {
+              // An app another admin removed: drop it, as saving it would create it again.
+              const matched = new Set(result.matched_uuids);
+              this.apps = this.apps.filter(app => matched.has(app.uuid));
+            }
           }
         } catch (e) {
           this.savedPositions = null;
@@ -1511,7 +1524,9 @@
             this.closeEditModal();
             await this.loadApps();
           } else {
-            this.editFormError = this.$t('apps.save_failed') + (await this.errorText(r));
+            // A gateway timeout or a server error can come after the app was saved: retrying could add it twice.
+            const unconfirmed = r.status >= 500 || r.status === 408;
+            this.editFormError = this.$t(unconfirmed ? 'apps.save_unconfirmed' : 'apps.save_failed') + (await this.errorText(r));
           }
         }, (e) => {
           // The server may have saved the app before the connection dropped.

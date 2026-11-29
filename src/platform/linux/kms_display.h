@@ -37,7 +37,7 @@ namespace platf::kms {
    * @return The connector type, or no value when the name isn't a connector type.
    */
   inline std::optional<std::uint32_t> connector_type_from_name(const std::string_view name) {
-    static constexpr std::array<std::pair<std::string_view, std::uint32_t>, 33> types {{
+    static constexpr auto types = std::to_array<std::pair<std::string_view, std::uint32_t>>({
       {"VGA", DRM_MODE_CONNECTOR_VGA},
       {"DVII", DRM_MODE_CONNECTOR_DVII},
       {"DVI-I", DRM_MODE_CONNECTOR_DVII},
@@ -71,14 +71,9 @@ namespace platf::kms {
       {"SPI", DRM_MODE_CONNECTOR_SPI},
 #ifdef DRM_MODE_CONNECTOR_USB
       {"USB", DRM_MODE_CONNECTOR_USB},
-#else
-      {"", DRM_MODE_CONNECTOR_Unknown},  // Keeps the array size; an empty name is not a connector type below.
 #endif
       {"Unknown", DRM_MODE_CONNECTOR_Unknown},
-    }};
-    if (name.empty()) {
-      return std::nullopt;
-    }
+    });
     for (const auto &[type_name, type] : types) {
       if (name == type_name) {
         return type;
@@ -154,8 +149,8 @@ namespace platf::kms {
     /**
      * @brief Whether a name given to this output is a guess rather than its DRM connector name.
      *
-     * The KMS backend matches compositor output names to DRM connectors by connector type and index, which can give
-     * a connector the name of an unrelated output (an unrecognized type such as APOLLO-00000001 parses as Unknown-1).
+     * The KMS backend matches compositor output names to DRM connectors by connector type and index, so a connector
+     * can carry a compositor's alias for it (`HDMI-1` for the DRM connector `HDMI-A-1`) rather than its own name.
      *
      * @param reported Name the capture reports for this output.
      * @return `true` when the name differs from the DRM connector name.

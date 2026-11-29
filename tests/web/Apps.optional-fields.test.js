@@ -177,6 +177,21 @@ describe('UUID-based applications', () => {
     expect(ctx.closeEditModal).not.toHaveBeenCalled()
   })
 
+  // A new app has no UUID yet: retrying after a gateway timeout that came after the save would add it twice.
+  // Bugs caught: 0, False positives: 0
+  it('says a save answered by a gateway or server error is unconfirmed', async () => {
+    const ctx = editContext({ name: 'Steam' })
+    Apps.methods.editApp.call(ctx, 0)
+    for (const status of [504, 502, 500, 408]) {
+      apiFetch.mockResolvedValueOnce({ status })
+      await Apps.methods.save.call(ctx)
+      expect(ctx.editFormError, String(status)).toBe('apps.save_unconfirmed' + 'error')
+    }
+    apiFetch.mockResolvedValueOnce({ status: 400 })
+    await Apps.methods.save.call(ctx)
+    expect(ctx.editFormError).toBe('apps.save_failed' + 'error')
+  })
+
   // Bugs caught: 0, False positives: 0
   it('creates a new application without a UUID so the server assigns one', () => {
     const ctx = editContext({ name: 'unused' })
@@ -332,8 +347,8 @@ describe('applications page', () => {
 
     Apps.methods.moveApp.call(ctx, 0, 1)
 
-    expect(Apps.methods.coverUrl.call(ctx, ctx.apps[0], 0)).toBe('/api/covers/1')
-    expect(Apps.methods.coverUrl.call(ctx, ctx.apps[1], 1)).toBe('/api/covers/0')
+    expect(Apps.methods.coverUrl.call(ctx, ctx.apps[0], 0)).toBe('/api/covers/1?uuid=b')
+    expect(Apps.methods.coverUrl.call(ctx, ctx.apps[1], 1)).toBe('/api/covers/0?uuid=a')
     expect(Apps.methods.coverUrl.call(ctx, ctx.apps[2], 2)).toBe('/api/covers/2')
   })
 
@@ -530,7 +545,7 @@ describe('applications page', () => {
     expect(wrapper.vm.apps.map(app => app.name)).toEqual(['B', 'A'])
     // Rendered, not only computed: the cards show covers at the confirmed positions.
     const covers = wrapper.findAll('img.app-poster').map(image => image.attributes('src'))
-    expect(covers).toEqual(['/api/covers/0', '/api/covers/1'])
+    expect(covers).toEqual(['/api/covers/0?uuid=b', '/api/covers/1?uuid=a'])
     wrapper.unmount()
     apiFetch.mockReset()
   })
@@ -552,6 +567,45 @@ describe('applications page', () => {
     expect(wrapper.vm.savedPositions).toBeNull()
     expect(wrapper.findAll('img.app-poster')).toHaveLength(0)
     expect(wrapper.findAll('.app-poster-placeholder').length).toBeGreaterThan(0)
+    wrapper.unmount()
+    apiFetch.mockReset()
+  })
+
+  // Saving an app another admin removed would create it again: keep only the apps the server matched.
+  // Bugs caught: 0, False positives: 0
+  it('drops the apps a partly matched reorder did not find when the reload fails', async () => {
+    const { flushPromises } = await import('@vue/test-utils')
+    const wrapper = await mountApps([{ name: 'A', uuid: 'a' }, { name: 'B', uuid: 'b' }, { name: 'C', uuid: 'c' }])
+    wrapper.vm.moveApp(0, 2)
+    apiFetch.mockImplementation(async url => (url === './api/apps'
+      ? { status: 500, json: async () => ({ error: 'apps.json unreadable' }) }
+      : { status: 200, json: async () => ({ status: true, order_matched: false, matched_uuids: ['b', 'a'] }) }))
+
+    await wrapper.vm.saveOrder()
+    await flushPromises()
+
+    expect(wrapper.vm.apps.map(app => app.name)).toEqual(['B', 'A'])
+    expect(wrapper.findAll('.app-card')).toHaveLength(2)
+    wrapper.unmount()
+    apiFetch.mockReset()
+  })
+
+  // The launch link stays focusable: Enter must not start a second action while one runs.
+  // Bugs caught: 0, False positives: 0
+  it('ignores a launch while another action runs, and takes the link out of reach', async () => {
+    const { flushPromises } = await import('@vue/test-utils')
+    const wrapper = await mountApps([{ name: 'A', uuid: 'a' }])
+    vi.stubGlobal('confirm', vi.fn(() => true))
+    apiFetch.mockClear()
+    wrapper.vm.actionDisabled = true
+    await flushPromises()
+
+    await wrapper.vm.launchApp({ name: 'A', uuid: 'a' })
+    expect(apiFetch).not.toHaveBeenCalled()
+    const link = wrapper.get('a.btn-success')
+    expect(link.attributes('href')).toBeUndefined()
+    expect(link.attributes('aria-disabled')).toBe('true')
+    vi.unstubAllGlobals()
     wrapper.unmount()
     apiFetch.mockReset()
   })

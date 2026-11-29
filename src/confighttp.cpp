@@ -1630,7 +1630,16 @@ namespace confighttp {
 
       // Whether each app is now at its position in the submitted order: the Web UI requests covers by position, and
       // an omitted UUID (an app another admin removed) moves every later app up.
-      output_tree["order_matched"] = reordered_apps_list.size() == order_uuids_json.size();
+      const bool order_matched = reordered_apps_list.size() == order_uuids_json.size();
+      output_tree["order_matched"] = order_matched;
+      if (!order_matched) {
+        // The apps the server still has, so a Web UI that can't reload the list can drop the others: saving one of
+        // them would create it again.
+        auto &matched = output_tree["matched_uuids"] = nlohmann::json::array();
+        for (const auto &app : reordered_apps_list) {
+          matched.push_back(app.at("uuid"));
+        }
+      }
 
       // Phase 2: Append any remaining apps from the original list that were not explicitly ordered.
       // These are app objects that were not marked 'item_moved' in Phase 1.
