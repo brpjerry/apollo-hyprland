@@ -538,11 +538,6 @@ namespace egl {
       return nullptr;
     }
 
-    if (!gladLoaderLoadEGL(display.get())) {
-      BOOST_LOG(error) << "Failed to reload EGL for initialized display"sv;
-      return nullptr;
-    }
-
     const char *extension_st = eglQueryString(display.get(), EGL_EXTENSIONS);
     const char *version = eglQueryString(display.get(), EGL_VERSION);
     const char *vendor = eglQueryString(display.get(), EGL_VENDOR);
@@ -563,6 +558,15 @@ namespace egl {
         BOOST_LOG(error) << "Missing extension: ["sv << ext << ']';
         return nullptr;
       }
+    }
+
+    // Once per process: capture may be calling EGL on another thread (see egl_loader_t).
+    static egl_loader_t loader {[](EGLDisplay initialized) {
+      return gladLoaderLoadEGL(initialized);
+    }};
+    if (!loader.ensure_loaded(display.get())) {
+      BOOST_LOG(error) << "Failed to load EGL for an initialized display"sv;
+      return nullptr;
     }
 
     return display;

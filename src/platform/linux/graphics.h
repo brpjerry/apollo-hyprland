@@ -6,7 +6,9 @@
 
 // standard includes
 #include <array>
+#include <atomic>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <string_view>
 
@@ -508,6 +510,52 @@ namespace egl {
     std::uint64_t modifier;  ///< DRM format modifier describing the buffer layout.
     std::array<std::uint32_t, 4> pitches;  ///< Row stride in bytes for each DMA-BUF plane.
     std::array<std::uint32_t, 4> offsets;  ///< Byte offset to the first pixel for each DMA-BUF plane.
+  };
+
+  /**
+   * @brief Loads the EGL functions for initialized displays once, whichever thread gets there first.
+   * @details glad keeps EGL's function pointers in process-wide variables. Loading them again for every display (the
+   *          encoder's converter opens one while capture is calling eglCreateImage() on another thread) wrote them
+   *          while they were read. EGL's functions don't depend on the display, and every display make_display()
+   *          accepts has the extensions it needs, so the first successful load serves them all.
+   */
+  class egl_loader_t {
+  public:
+    /**
+     * @brief Function that loads the EGL functions for a display, returning nonzero on success.
+     */
+    using load_fn = std::function<int(EGLDisplay)>;
+
+    /**
+     * @brief Create a loader.
+     *
+     * @param load Function that loads the EGL functions (gladLoaderLoadEGL).
+     */
+    explicit egl_loader_t(load_fn load):
+        load {std::move(load)} {
+    }
+
+    /**
+     * @brief Load the functions unless an earlier call did.
+     *
+     * @param display Initialized display.
+     * @return True when the functions are loaded.
+     */
+    bool ensure_loaded(EGLDisplay display) {
+      if (loaded.load(std::memory_order_acquire)) {
+        return true;
+      }
+      std::scoped_lock lock {mutex};
+      if (!loaded.load(std::memory_order_relaxed) && load(display)) {
+        loaded.store(true, std::memory_order_release);
+      }
+      return loaded.load(std::memory_order_relaxed);
+    }
+
+  private:
+    load_fn load;
+    std::mutex mutex;
+    std::atomic<bool> loaded {false};
   };
 
   /**
