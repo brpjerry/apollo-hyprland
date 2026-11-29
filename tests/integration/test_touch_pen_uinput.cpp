@@ -36,6 +36,7 @@
   #include <moonlight-common-c/src/Limelight.h>
   #include <src/platform/linux/input/abs_input.h>
   #include <src/platform/virtualhid_input.h>
+  #include <src/utility.h>
 
 using namespace std::literals;
 
@@ -218,6 +219,10 @@ namespace {
 TEST_F(TouchPenUinputTest, TouchScreenThroughLibinput) {
   auto g = grab(context().touch.get());
   ASSERT_TRUE(g);
+  // The client's devices lift what is still down when they go: do that while the grab holds, also after a failure.
+  const auto close_client = util::fail_guard([this] {
+    client.reset();
+  });
   auto touch = [&](const platf::touch_input_t &t) {
     return [&, t] {
       platf::touch_update(client.get(), port, t);
@@ -260,6 +265,10 @@ TEST_F(TouchPenUinputTest, TouchScreenThroughLibinput) {
 TEST_F(TouchPenUinputTest, PenTabletThroughLibinput) {
   auto g = grab(context().pen.get());
   ASSERT_TRUE(g);
+  // The pen ends in proximity with a button down; its cleanup must happen while the grab holds, also after a failure.
+  const auto close_client = util::fail_guard([this] {
+    client.reset();
+  });
 
   struct seen_t {
     std::vector<libinput_event_type> types;

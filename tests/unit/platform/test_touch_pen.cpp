@@ -179,9 +179,13 @@ TEST(TouchPenTest, PenToolChangesWhenTheDeviceHasAnotherTool) {
   // An unnamed tool stays the eraser the client asked for, so a swap the device missed is tried again.
   pen_event(pen(LI_TOUCH_EVENT_MOVE, LI_TOOL_TYPE_UNKNOWN), state);
   EXPECT_TRUE(pen_tool_changes(LI_TOOL_TYPE_PEN, state));
-  // Leaving is not a swap.
+  // Leaving is not a swap, but a device that kept the tool still has to let it go.
   pen_event(pen(LI_TOUCH_EVENT_HOVER_LEAVE, LI_TOOL_TYPE_PEN), state);
   EXPECT_FALSE(pen_tool_changes(LI_TOOL_TYPE_ERASER, state));
+  EXPECT_TRUE(pen_exit_pending(LI_TOOL_TYPE_ERASER, state));
+  EXPECT_FALSE(pen_exit_pending(std::nullopt, state));
+  pen_event(pen(LI_TOUCH_EVENT_HOVER, LI_TOOL_TYPE_PEN), state);
+  EXPECT_FALSE(pen_exit_pending(LI_TOOL_TYPE_PEN, state));
 }
 
 // Bugs caught: 0, False positives: 0
@@ -353,6 +357,30 @@ TEST_F(LinuxTouchPenTest, ToolSwapFollowsWhatTheDeviceAccepted) {
   platf::pen_update(client.get(), port(), pen(LI_TOUCH_EVENT_MOVE, LI_TOOL_TYPE_UNKNOWN));
   EXPECT_EQ(context().pen->submit_count(), before + 2);  // The pen's leave, then the eraser
   EXPECT_EQ(context().pen->last_submitted_tool().tool, lvh::PenToolType::eraser);
+}
+
+// Bugs caught: 0, False positives: 0
+TEST_F(LinuxTouchPenTest, ButtonOnlyAfterARefusedLeaveTakesTheToolOutFirst) {
+  start(nullptr);
+  auto &runtime = *platf::virtualhid::get_input_context(input).runtime;
+  platf::pen_update(client.get(), port(), pen(LI_TOUCH_EVENT_HOVER, LI_TOOL_TYPE_PEN));
+  // The device refuses the client's leave, so it still has the pen (here: a new device, whose state is a pen).
+  ASSERT_TRUE(context().pen->close().ok());
+  platf::pen_update(client.get(), port(), pen(LI_TOUCH_EVENT_HOVER_LEAVE, LI_TOOL_TYPE_UNKNOWN));
+  auto replaced = runtime.create_pen_tablet();
+  ASSERT_TRUE(replaced);
+  context().pen = std::move(replaced.pen_tablet);
+
+  // A button pressed while the client has nothing in proximity: the leave is retried first, so the press waits for
+  // the next tool instead of reaching the pen and then that tool.
+  const auto before = context().pen->submit_count();
+  platf::pen_update(client.get(), port(), pen(LI_TOUCH_EVENT_BUTTON_ONLY, LI_TOOL_TYPE_UNKNOWN, 0, 0, 0, LI_PEN_BUTTON_PRIMARY));
+  EXPECT_EQ(context().pen->submit_count(), before + 2);
+  EXPECT_EQ(context().pen->last_submitted_tool().transition, lvh::PointerTransition::leave);
+
+  // Once out, button-only events go straight to the device.
+  platf::pen_update(client.get(), port(), pen(LI_TOUCH_EVENT_BUTTON_ONLY, LI_TOOL_TYPE_UNKNOWN, 0, 0, 0, 0));
+  EXPECT_EQ(context().pen->submit_count(), before + 3);
 }
 
 // Bugs caught: 0, False positives: 0

@@ -73,6 +73,10 @@ namespace platf::touch_pen {
     return after.in_proximity && device_tool && *device_tool != after.tool;
   }
 
+  bool pen_exit_pending(std::optional<std::uint8_t> device_tool, const pen_state_t &state) {
+    return !state.in_proximity && device_tool.has_value();
+  }
+
   std::string client_device_suffix(int process_id, int client_id) {
     return std::format(" (client {}-{})", process_id, client_id);
   }

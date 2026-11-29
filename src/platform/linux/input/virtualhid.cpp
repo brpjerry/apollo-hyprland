@@ -233,12 +233,15 @@ namespace platf {
      *          otherwise press a button on the old tool and again on the new one. This also covers a button-only event
      *          after a swap the device refused.
      * @param raw Client devices, with the client's pen state.
+     * @param retry_exit Also take the tool out when the client has none in proximity (a leave the device refused).
+     *                   Events that carry a tool leave it out: they bring a tool in, or leave themselves.
      * @return false when the device refused to take the tool out; the event is dropped then.
      */
-    bool leave_replaced_pen_tool(client_input_raw_t &raw) {
+    bool leave_replaced_pen_tool(client_input_raw_t &raw, bool retry_exit) {
       auto &pen = *raw.virtualhid.pen;
       const auto device = pen.last_submitted_tool();
-      if (!touch_pen::pen_tool_changes(device_pen_tool(device), raw.pen_state)) {
+      const auto device_tool = device_pen_tool(device);
+      if (!touch_pen::pen_tool_changes(device_tool, raw.pen_state) && !(retry_exit && touch_pen::pen_exit_pending(device_tool, raw.pen_state))) {
         return true;
       }
       auto leave = device;
@@ -442,7 +445,7 @@ namespace platf {
     }
 
     if (touch_pen::pen_buttons_only(pen)) {
-      if (!leave_replaced_pen_tool(raw)) {
+      if (!leave_replaced_pen_tool(raw, true)) {
         return;
       }
       const std::array buttons {
@@ -466,7 +469,7 @@ namespace platf {
 
     // The client's tool is remembered even if this event is dropped, so a later event without a tool retries the swap.
     auto event = touch_pen::pen_event(pen, raw.pen_state);
-    if (!leave_replaced_pen_tool(raw)) {
+    if (!leave_replaced_pen_tool(raw, false)) {
       return;
     }
     const auto port = device_port(raw.pen_binder, touch_port, event);

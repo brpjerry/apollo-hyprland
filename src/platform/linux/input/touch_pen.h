@@ -70,6 +70,16 @@ namespace platf::touch_pen {
   bool pen_tool_changes(std::optional<std::uint8_t> device_tool, const pen_state_t &after);
 
   /**
+   * @brief Whether the device still has a tool in proximity that the client took out.
+   * @details The client's leave failed on the device. A button-only event must retry it first: the button would
+   *          otherwise be pressed on the old tool and again on the next tool that comes in.
+   * @param device_tool LI_TOOL_TYPE_* the device last accepted in proximity, or nullopt when it has none.
+   * @param state The client's pen state.
+   * @return True when the client has no tool in proximity and the device has one.
+   */
+  bool pen_exit_pending(std::optional<std::uint8_t> device_tool, const pen_state_t &state);
+
+  /**
    * @brief Suffix for a client's device names, unique on the host, e.g. " (client 4242-3)".
    * @details Hyprland binds devices to an output by name, so clients must not share names, not even with the clients
    * of another Apollo process on the same compositor: the process id keeps them apart.
