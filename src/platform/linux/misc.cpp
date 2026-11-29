@@ -720,10 +720,13 @@ namespace platf {
 
     outcome_t adjuster_t::apply(pid_t tid, int nice, std::string_view thread_name) {
       // Streaming threads start together: one at a time finds out whether RTKit is there while the others wait. A
-      // transient failure leaves that open, so the next waiting thread asks in turn rather than all at once.
+      // transient failure leaves that open, so the next waiting thread asks in turn rather than all at once. Once it
+      // is known, a thread that waited makes its own request without the lock, alongside the others.
       if (nice < 0 && !rtkit_known_.load(std::memory_order_acquire)) {
-        std::lock_guard lock {probe_mutex_};
-        return apply_request(tid, nice, thread_name);
+        std::unique_lock lock {probe_mutex_};
+        if (!rtkit_known_.load(std::memory_order_acquire)) {
+          return apply_request(tid, nice, thread_name);
+        }
       }
       return apply_request(tid, nice, thread_name);
     }
@@ -738,10 +741,11 @@ namespace platf {
             BOOST_LOG(debug) << "RTKit set thread ["sv << thread_name << "] to nice "sv << nice;
             return {method_e::rtkit, nice, false};
           case rtkit_result_e::unavailable:
-            rtkit_known_.store(true, std::memory_order_release);
+            // Missing before known: a thread that sees it known (and skips the lock) must not ask again.
             if (!rtkit_unavailable_.exchange(true)) {
               BOOST_LOG(info) << "RTKit is not available ("sv << error << "); thread priorities are set with setpriority()"sv;
             }
+            rtkit_known_.store(true, std::memory_order_release);
             break;
           case rtkit_result_e::failed:
             BOOST_LOG(debug) << "RTKit could not set thread ["sv << thread_name << "] to nice "sv << nice << ": "sv << error;

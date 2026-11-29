@@ -262,6 +262,8 @@ namespace {
     int current {0};  ///< What current_nice reports.
     std::chrono::milliseconds rtkit_delay {0};  ///< How long RTKit takes to answer.
     std::atomic<int> rtkit_calls {0};  ///< RTKit requests made.
+    std::atomic<int> rtkit_in_flight {0};  ///< RTKit requests being answered right now.
+    std::atomic<int> rtkit_max_in_flight {0};  ///< Most RTKit requests answered at once.
     std::mutex mutex;  ///< Guards set_nice_calls: several threads may request at once.
     std::vector<int> set_nice_calls;  ///< Nice levels passed to set_nice.
 
@@ -274,7 +276,12 @@ namespace {
       return {
         .rtkit = [this](pid_t, int, std::string &error) {
           const int call = rtkit_calls++;
+          const int in_flight = ++rtkit_in_flight;
+          for (int max = rtkit_max_in_flight.load(); in_flight > max && !rtkit_max_in_flight.compare_exchange_weak(max, in_flight);) {
+            // Another request raised the maximum meanwhile; compare again.
+          }
           std::this_thread::sleep_for(rtkit_delay);
+          --rtkit_in_flight;
           error = "The name is not activatable";
           return call < transient_failures ? tp::rtkit_result_e::failed : rtkit_result;
         },
@@ -417,6 +424,27 @@ TEST(ThreadPriorityTest, ThreadsStartingTogetherAskOneAtATimeAfterATransientFail
   }
   // The failed probe, then the one that finds RTKit missing; the other two use what it found.
   EXPECT_EQ(fake.rtkit_calls.load(), 2);
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(ThreadPriorityTest, ThreadsQueuedBehindAWorkingRtkitAskItTogether) {
+  // The first request finds RTKit; the threads that waited for it then ask at the same time, not one by one.
+  fake_priority_backend_t fake;
+  fake.rtkit_result = tp::rtkit_result_e::ok;
+  fake.rtkit_delay = std::chrono::milliseconds(100);
+  tp::adjuster_t adjuster {fake.backend()};
+
+  std::vector<std::thread> threads;
+  for (int i = 0; i < 4; ++i) {
+    threads.emplace_back([&adjuster, i]() {
+      adjuster.apply(i + 1, -10, "test");
+    });
+  }
+  for (auto &thread : threads) {
+    thread.join();
+  }
+  EXPECT_EQ(fake.rtkit_calls.load(), 4);
+  EXPECT_GE(fake.rtkit_max_in_flight.load(), 2);
 }
 
 // Bugs caught: 0, False positives: 0
