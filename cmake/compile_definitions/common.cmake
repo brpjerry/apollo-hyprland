@@ -119,6 +119,9 @@ if(WIN32 OR (UNIX AND NOT APPLE))
     function(add_nvenc_sdk_implementation target_name sdk_version sdk_include_dir)
         add_library(${target_name} OBJECT ${NVENC_IMPLEMENTATION_SOURCES})
         target_include_directories(${target_name} BEFORE PRIVATE "${sdk_include_dir}")
+        # The sources include Sunshine headers that use these: take their include paths and definitions, as the
+        # executable does (needed when they come from CPM/FetchContent rather than the system).
+        target_link_libraries(${target_name} PRIVATE nlohmann_json::nlohmann_json ${Boost_LIBRARIES})
         target_compile_definitions(${target_name} PRIVATE
                 NVENC_FACTORY_SUFFIX=${sdk_version}
                 NVENC_NAMESPACE=nvenc_${sdk_version}
@@ -140,8 +143,8 @@ if(WIN32 OR (UNIX AND NOT APPLE))
                 $<TARGET_OBJECTS:nvenc_sdk_1301>
         )
     else()
-        # Linux builds one implementation, against the NVENC headers FFmpeg is built with (SDK 13.1), so the
-        # native encoder needs the same driver as FFmpeg's nvenc encoders.
+        # Linux builds one native implementation, against SDK 13.1 (nv_codec_headers.cmake makes sure the headers
+        # are 13.1), so it needs a driver that supports NVENC API 13.1.
         add_nvenc_sdk_implementation(nvenc_sdk_1301 1301 "${NV_CODEC_HEADERS_13_1_INCLUDE_DIR}")
         list(APPEND NVENC_SOURCES $<TARGET_OBJECTS:nvenc_sdk_1301>)
     endif()
