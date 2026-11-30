@@ -628,9 +628,9 @@ TEST(HyprlandSettingsManagerTest, ApplyAfterAnIncompleteRevertRestoresTheSavedWo
 }
 
 // Bugs caught: 0, False positives: 0
-TEST(HyprlandSettingsManagerTest, ApplyShowsTheTargetsWorkspaceAgainWhenTheFinalLayoutFails) {
-  // The layout that satisfied the rules is the last one Hyprland answers for a moment: apply cannot see which
-  // workspace HDMI-A-1 shows now, so it shows the one it should.
+TEST(HyprlandSettingsManagerTest, ApplyDecidesOnTheLayoutThatSettledTheRules) {
+  // The layout that satisfied the rules is the last one Hyprland answers for a moment: it shows HDMI-A-1 on a
+  // workspace DP-3 handed it, which is enough to put the right one back.
   auto c = desk();
   c->steal_active = true;
   c->on_rule = [&](const monitor_rule_t &rule) {
@@ -642,6 +642,44 @@ TEST(HyprlandSettingsManagerTest, ApplyShowsTheTargetsWorkspaceAgainWhenTheFinal
   settings_manager_t m {c, p, fast()};
   ASSERT_EQ(m.applySettings(cfg("HDMI-A-1", Prep::EnsureOnlyDisplay)), ApplyResult::Ok);
   EXPECT_EQ(out(*c, "HDMI-A-1").active_workspace, "2");
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(HyprlandSettingsManagerTest, LostLayoutReplyDoesNotUndoASettledApply) {
+  // The settled layout already shows HDMI-A-1 on its own workspace; Hyprland then stops answering for a moment and
+  // refuses dispatches. Nothing needs sending, so the apply stands.
+  auto c = desk();
+  c->on_rule = [&](const monitor_rule_t &rule) {
+    if (rule.disabled == true) {
+      c->layouts_until_failure = 1;
+      c->refuse_dispatch = true;
+    }
+  };
+  auto p = std::make_shared<memory_persistence_t>();
+  settings_manager_t m {c, p, fast()};
+  EXPECT_EQ(m.applySettings(cfg("HDMI-A-1", Prep::EnsureOnlyDisplay)), ApplyResult::Ok);
+  EXPECT_FALSE(out(*c, "DP-3").enabled);
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(HyprlandSettingsManagerTest, UnreachableRevertRetryKeepsTheUsersWorkspace) {
+  // After the revert that only missed the unplugged DP-3, a retry finds Hyprland not answering: it changed nothing,
+  // so what HDMI-A-1 shows afterwards is still the user's.
+  auto c = desk();
+  auto p = std::make_shared<memory_persistence_t>();
+  settings_manager_t m {c, p, fast()};
+  ASSERT_EQ(m.applySettings(cfg("HDMI-A-1", Prep::EnsureOnlyDisplay)), ApplyResult::Ok);
+  std::erase_if(c->current.outputs, [](const output_t &o) {
+    return o.name == "DP-3";
+  });
+  ASSERT_EQ(m.revertSettings(), RevertResult::TopologyIsInvalid);
+  c->reachable = false;
+  ASSERT_EQ(m.revertSettings(), RevertResult::ApiTemporarilyUnavailable);
+  c->reachable = true;
+
+  c->show_workspace("HDMI-A-1", "3");
+  ASSERT_EQ(m.applySettings(cfg("HDMI-A-1", Prep::EnsureOnlyDisplay)), ApplyResult::Ok);
+  EXPECT_EQ(out(*c, "HDMI-A-1").active_workspace, "3");
 }
 
 // Bugs caught: 0, False positives: 0

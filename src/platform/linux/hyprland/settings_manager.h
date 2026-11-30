@@ -371,7 +371,8 @@ namespace hyprland::dd {
   private:
     bool save_state(const std::optional<state_t> &state);
     /// Issue the rules and HDR changes and wait until the layout reports them.
-    failure_e execute(const plan_t &plan, const layout_t &current, std::string &failure);
+    /// `settled`, if given, receives the layout that showed the plan done.
+    failure_e execute(const plan_t &plan, const layout_t &current, std::string &failure, layout_t *settled = nullptr);
     std::optional<layout_t> wait_for(const plan_t &plan, std::string &failure, failure_e &kind);
     /// revert_steps(), remembering whether it left the layout half restored (revert_incomplete_).
     RevertResult revert(bool log_nothing_to_do);
@@ -384,6 +385,7 @@ namespace hyprland::dd {
     /// The last revert stopped part way: the layout is partly the stream's, and the next apply must not take it for
     /// the user's (the target's workspace comes from the saved state then).
     bool revert_incomplete_ = false;
+    bool revert_reached_ = false;  ///< The current revert_steps() got a layout (and so may have changed something).
   };
 
   /**

@@ -977,7 +977,7 @@ namespace hyprland::dd {
     }
   }
 
-  failure_e settings_manager_t::execute(const plan_t &plan, const layout_t &current, std::string &failure) {
+  failure_e settings_manager_t::execute(const plan_t &plan, const layout_t &current, std::string &failure, layout_t *settled) {
     plan_t issued;
     for (const auto &rule : rules_for(plan, current, compositor_->merges_rules())) {
       if (!compositor_->set_monitor(rule)) {
@@ -1010,7 +1010,14 @@ namespace hyprland::dd {
       }
     }
     failure_e kind = failure_e::none;
-    return wait_for(plan, failure, kind) ? failure_e::none : kind;
+    auto layout = wait_for(plan, failure, kind);
+    if (!layout) {
+      return kind;
+    }
+    if (settled) {
+      *settled = std::move(*layout);
+    }
+    return failure_e::none;
   }
 
   ApplyResult settings_manager_t::applySettings(const display_device::SingleDisplayConfiguration &config) {
@@ -1064,7 +1071,8 @@ namespace hyprland::dd {
     }
 
     std::string failure;
-    if (const auto failed = execute(plan.plan, *current, failure); failed != failure_e::none) {
+    layout_t after;
+    if (const auto failed = execute(plan.plan, *current, failure, &after); failed != failure_e::none) {
       BOOST_LOG(error) << "Hyprland display device: applying the settings failed: "sv << failure << "; reverting"sv;
       std::ignore = revert(false);
       switch (failed) {
@@ -1094,12 +1102,11 @@ namespace hyprland::dd {
     if (const auto *saved = state.find(plan.target); revert_incomplete_ && saved && !saved->active_workspace.empty()) {
       wanted_workspace = saved->active_workspace;
     }
-    // Without any layout now, whether the target still shows it is not known: show it anyway.
-    const auto after = compositor_->layout();
-    const auto *target_after = after ? after->find(plan.target) : nullptr;
-    const bool show_again = target_before && !wanted_workspace.empty() &&
-                            (!after || (target_after && target_after->enabled && target_after->active_workspace != wanted_workspace &&
-                                        (!after->workspaces_listed || after->find_workspace(wanted_workspace))));
+    // Decided on the layout that showed the rules landed, not on another query that may not be answered.
+    const auto *target_after = after.find(plan.target);
+    const bool show_again = target_before && target_after && target_after->enabled && !wanted_workspace.empty() &&
+                            target_after->active_workspace != wanted_workspace &&
+                            (!after.workspaces_listed || after.find_workspace(wanted_workspace));
     if (show_again && !compositor_->show_workspace(plan.target, wanted_workspace)) {
       BOOST_LOG(error) << "Hyprland display device: cannot show workspace "sv << wanted_workspace << " on "sv << plan.target << " again; reverting"sv;
       std::ignore = revert(false);
@@ -1115,8 +1122,14 @@ namespace hyprland::dd {
   }
 
   RevertResult settings_manager_t::revert(bool log_nothing_to_do) {
+    revert_reached_ = false;
     const auto result = revert_steps(log_nothing_to_do);
-    revert_incomplete_ = result != RevertResult::Ok && state_.has_value();
+    // A revert that could not even read the layout changed nothing: what the monitors show is as before.
+    if (result == RevertResult::Ok) {
+      revert_incomplete_ = false;
+    } else if (revert_reached_) {
+      revert_incomplete_ = state_.has_value();
+    }
     return result;
   }
 
@@ -1132,6 +1145,7 @@ namespace hyprland::dd {
       BOOST_LOG(warning) << "Hyprland display device: Hyprland is not reachable, cannot revert yet"sv;
       return RevertResult::ApiTemporarilyUnavailable;
     }
+    revert_reached_ = true;
     const state_t state = *state_;
     BOOST_LOG(info) << "Hyprland display device: reverting the display settings"sv;
 
