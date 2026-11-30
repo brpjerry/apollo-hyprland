@@ -11,6 +11,7 @@
   #include <algorithm>
   #include <atomic>
   #include <chrono>
+  #include <cstdlib>
   #include <cstring>
   #include <memory>
   #include <optional>
@@ -30,6 +31,8 @@
   #undef namespace
 
   // local includes
+  #include "private_hyprland.h"
+
   #include <src/platform/linux/hyprland/ipc.h>
 
 namespace test_wl {

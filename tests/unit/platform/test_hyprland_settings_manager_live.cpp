@@ -11,6 +11,9 @@
 
 #ifdef SUNSHINE_BUILD_WAYLAND
 
+  // test includes
+  #include "private_hyprland.h"
+
   // standard includes
   #include <cstdlib>
   #include <filesystem>
@@ -53,13 +56,12 @@ namespace {
     std::shared_ptr<hyprland_compositor_t> compositor;
 
     void SetUp() override {
-      const char *private_dir = std::getenv("APOLLO_HEADLESS_HYPRLAND_DIR");
-      const char *runtime = std::getenv("XDG_RUNTIME_DIR");
-      const char *sig = std::getenv("HYPRLAND_INSTANCE_SIGNATURE");
       // Only inside the private instance: run-headless-hyprland.sh gives it its own XDG_RUNTIME_DIR.
-      if (!private_dir || !runtime || !sig || fs::path {private_dir} != fs::path {runtime}) {
+      if (!test_wl::in_private_hyprland()) {
         GTEST_SKIP() << "Needs the private headless Hyprland: run scripts/hyprland/test-live.sh";
       }
+      const char *runtime = std::getenv("XDG_RUNTIME_DIR");
+      const char *sig = std::getenv("HYPRLAND_INSTANCE_SIGNATURE");
       hypr_dir = fs::path {runtime} / "hypr";
       signature = sig;
       compositor = make_compositor([](const output_t &o) {

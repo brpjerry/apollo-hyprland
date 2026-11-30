@@ -398,6 +398,7 @@ namespace video {
       YUV444,  ///< YUV 4:4:4 support.
       DYNAMIC_RANGE_YUV444,  ///< YUV 4:4:4 HDR support.
       VUI_PARAMETERS,  ///< AMD encoder with VAAPI doesn't add VUI parameters to SPS.
+      REF_FRAME_INVALIDATION,  ///< The driver can invalidate reference frames for this codec (native NVENC).
       MAX_FLAGS  ///< Maximum number of flags.
     };
 
@@ -420,6 +421,7 @@ namespace video {
         _CONVERT(YUV444);
         _CONVERT(DYNAMIC_RANGE_YUV444);
         _CONVERT(VUI_PARAMETERS);
+        _CONVERT(REF_FRAME_INVALIDATION);
         _CONVERT(MAX_FLAGS);
       }
 #ifndef DOXYGEN
@@ -562,6 +564,10 @@ namespace video {
 
 #if !defined(__APPLE__)
   extern encoder_t nvenc;  // available for windows and linux
+#endif
+
+#if !defined(_WIN32) && !defined(__APPLE__)
+  extern encoder_t nvenc_ffmpeg;  ///< FFmpeg's NVENC encoders, the fallback for the native Linux `nvenc`.
 #endif
 
 #ifdef _WIN32
@@ -841,6 +847,44 @@ namespace video {
   config_t resolve_dynamic_range(const encoder_t &encoder, config_t config);
 
   /**
+   * @brief Ends a capture that keeps reinitializing without ever producing a frame.
+   * @details A backend that fails the same way after every reopen (e.g. a PipeWire stream that rejects the only
+   *          buffer type it is offered) would otherwise reopen forever. Any captured frame starts the count again, so
+   *          a stream that works between reinitializations (output changes, HDR switches) is never stopped.
+   */
+  class reinit_budget_t {
+  public:
+    /**
+     * @brief Create a budget.
+     *
+     * @param limit Reinitializations in a row without a frame that are still allowed.
+     */
+    explicit reinit_budget_t(int limit):
+        limit {limit} {
+    }
+
+    /**
+     * @brief Record a captured frame: the capture works, so the count starts again.
+     */
+    void frame_captured() {
+      reinits = 0;
+    }
+
+    /**
+     * @brief Count a reinitialization.
+     *
+     * @return False when the capture has reinitialized more than `limit` times in a row without a frame.
+     */
+    bool allow_reinit() {
+      return ++reinits <= limit;
+    }
+
+  private:
+    int limit;
+    int reinits = 0;
+  };
+
+  /**
    * @brief Clear all published encoder probe results.
    */
   void reset_encoder_probe_results();
@@ -850,8 +894,10 @@ namespace video {
    * @details A codec that did not pass its probe publishes no capabilities.
    *
    * @param encoder Encoder whose probed codec capabilities should be published.
+   * @param legacy_codecs_offered MPEG-2 or H.263+ is offered too (by FFmpeg encoders, which can't invalidate reference
+   *        frames).
    */
-  void record_encoder_probe_results(const encoder_t &encoder);
+  void record_encoder_probe_results(const encoder_t &encoder, bool legacy_codecs_offered = false);
 
   /**
    * @brief Capture and encode video for a streaming session.

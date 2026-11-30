@@ -5,6 +5,8 @@
 #pragma once
 
 // standard includes
+#include <cstdint>
+#include <optional>
 #include <utility>
 
 // lib includes
@@ -21,6 +23,27 @@ namespace stream {
   constexpr auto AUDIO_STREAM_PORT = 11;  ///< GameStream base-port offset used for the audio UDP stream.
 
   struct session_t;
+
+  /**
+   * @brief Combine a client's report of lost frames with a report the encoder has not picked up yet.
+   * @details The encoder takes one pending range: a newer report replacing an older one would leave the older losses
+   *          referenced. The encoder falls back to an IDR frame when the merged range is too large. A reversed range
+   *          stays reversed, so that the encoder answers it with an IDR frame instead of a recovery frame.
+   *
+   * @param pending Range still waiting for the encoder, if any.
+   * @param report First and last lost frame of the new report.
+   * @return Range covering both.
+   */
+  std::pair<std::int64_t, std::int64_t> merge_ref_frame_invalidation(const std::optional<std::pair<std::int64_t, std::int64_t>> &pending, std::pair<std::int64_t, std::int64_t> report);
+
+  /**
+   * @brief Read the first and last lost frame of a client's reference-frame invalidation report.
+   * @details The two frame numbers are little-endian 64-bit integers at any alignment in the payload.
+   *
+   * @param payload Control message payload after the packet type.
+   * @return First and last lost frame, or std::nullopt when the payload is shorter than two frame numbers.
+   */
+  std::optional<std::pair<std::int64_t, std::int64_t>> parse_ref_frame_invalidation(std::string_view payload);
 
   /**
    * @brief Stream configuration shared by capture and network senders.

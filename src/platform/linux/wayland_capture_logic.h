@@ -467,6 +467,19 @@ namespace wl {
   };
 
   /**
+   * @brief Whether a BGRA frame of this size can be read back from GL into system memory in one call.
+   * @details glGetTextureSubImage() takes the buffer size as a GLsizei (int).
+   *
+   * @param width Width in pixels.
+   * @param height Height in pixels.
+   * @return True when the frame is not empty and its byte count fits an int.
+   */
+  inline bool fits_gl_readback(int width, int height) {
+    // Divided rather than multiplied, so no width and height can overflow the check itself.
+    return width > 0 && height > 0 && width <= std::numeric_limits<std::int32_t>::max() / 4 / height;
+  }
+
+  /**
    * @brief A frame rate as a fraction, in frames per second.
    */
   struct frame_rate_t {

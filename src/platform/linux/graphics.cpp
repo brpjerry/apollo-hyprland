@@ -56,9 +56,9 @@ extern "C" {
 using namespace std::literals;
 
 namespace gl {
-  GladGLContext ctx;  ///< Loaded OpenGL function table for the active context.
+  thread_local GladGLContext ctx;  ///< OpenGL functions of the context current on this thread.
 
-  static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC egl_image_target_texture_2d_fn = nullptr;
+  static thread_local PFNGLEGLIMAGETARGETTEXTURE2DOESPROC egl_image_target_texture_2d_fn = nullptr;
 
   /**
    * @brief Bind an EGL image to the current OpenGL texture target.
@@ -493,6 +493,23 @@ namespace egl {
     return eglGetError() != EGL_SUCCESS;
   }
 
+  dmabuf_functions_t resolve_dmabuf_functions(const std::function<void *(const char *)> &get_proc) {
+    return {
+      .create_image = reinterpret_cast<PFNEGLCREATEIMAGEPROC>(get_proc("eglCreateImage")),
+      .destroy_image = reinterpret_cast<PFNEGLDESTROYIMAGEPROC>(get_proc("eglDestroyImage")),
+      .query_formats = reinterpret_cast<PFNEGLQUERYDMABUFFORMATSEXTPROC>(get_proc("eglQueryDmaBufFormatsEXT")),
+      .query_modifiers = reinterpret_cast<PFNEGLQUERYDMABUFMODIFIERSEXTPROC>(get_proc("eglQueryDmaBufModifiersEXT")),
+    };
+  }
+
+  const dmabuf_functions_t &dmabuf_functions() {
+    // Initialized once, thread-safely, and const afterwards: no thread ever sees it change.
+    static const dmabuf_functions_t functions = resolve_dmabuf_functions([](const char *name) {
+      return reinterpret_cast<void *>(eglGetProcAddress(name));
+    });
+    return functions;
+  }
+
   display_t make_display(std::variant<gbm::gbm_t::pointer, wl_display *, _XDisplay *> native_display) {
     int egl_platform;
     void *native_display_p;
@@ -514,6 +531,12 @@ namespace egl {
         BOOST_LOG(error) << "egl::make_display(): Index ["sv << native_display.index() << "] not implemented"sv;
         return nullptr;
     }
+
+    // See egl_table_loader_t: held until glad's EGL table has been loaded, so no thread reads it while it is written.
+    static egl_table_loader_t table_loader {[](EGLDisplay initialized) {
+      return gladLoaderLoadEGL(initialized);
+    }};
+    const auto load_lock = table_loader.lock_until_loaded();
 
     // Initialize EGL with the selected platform and its native display handle.
     EGLDisplay raw_display = EGL_NO_DISPLAY;
@@ -538,8 +561,14 @@ namespace egl {
       return nullptr;
     }
 
-    if (!gladLoaderLoadEGL(display.get())) {
-      BOOST_LOG(error) << "Failed to reload EGL for initialized display"sv;
+    // Checked here, when capture picks its path, so that a display that can't import dma-bufs is never used for them
+    // (capture falls back to shared memory or fails once) instead of failing every frame and reopening.
+    if (major < 1 || (major == 1 && minor < 5)) {
+      BOOST_LOG(error) << "EGL "sv << major << '.' << minor << " display: dma-buf import needs EGL 1.5"sv;
+      return nullptr;
+    }
+    if (!dmabuf_functions().complete()) {
+      BOOST_LOG(error) << "EGL lacks eglCreateImage/eglDestroyImage or the dma-buf queries; can't import dma-bufs"sv;
       return nullptr;
     }
 
@@ -559,10 +588,15 @@ namespace egl {
     };
 
     for (auto ext : extensions) {
-      if (!std::string_view {extension_st}.contains(ext)) {
+      if (!extension_st || !std::string_view {extension_st}.contains(ext)) {
         BOOST_LOG(error) << "Missing extension: ["sv << ext << ']';
         return nullptr;
       }
+    }
+
+    if (!table_loader.ensure_loaded(display.get(), load_lock)) {
+      BOOST_LOG(error) << "Failed to load EGL for an initialized display"sv;
+      return nullptr;
     }
 
     return display;
@@ -775,7 +809,7 @@ namespace egl {
 
     rgb_t rgb {
       egl_display,
-      eglCreateImage(egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attribs.data()),
+      dmabuf_functions().create_image(egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attribs.data()),
       gl::tex_t::make(1)
     };
 
@@ -885,8 +919,8 @@ namespace egl {
 
     nv12_t nv12 {
       egl_display,
-      eglCreateImage(egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, y_attribs.data()),
-      eglCreateImage(egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, uv_attribs.data()),
+      dmabuf_functions().create_image(egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, y_attribs.data()),
+      dmabuf_functions().create_image(egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, uv_attribs.data()),
       gl::tex_t::make(2),
       gl::frame_buf_t::make(2),
       std::move(fds)
@@ -938,9 +972,9 @@ namespace egl {
 
     yuv444_t yuv444 {
       egl_display,
-      eglCreateImage(egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, y_attribs.data()),
-      eglCreateImage(egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, u_attribs.data()),
-      eglCreateImage(egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, v_attribs.data()),
+      dmabuf_functions().create_image(egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, y_attribs.data()),
+      dmabuf_functions().create_image(egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, u_attribs.data()),
+      dmabuf_functions().create_image(egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, v_attribs.data()),
       gl::tex_t::make(3),
       gl::frame_buf_t::make(3),
       std::move(fds)
@@ -1194,28 +1228,35 @@ namespace egl {
     return 0;
   }
 
-  std::optional<sws_t> sws_t::make_nv12(int in_width, int in_height, int out_width, int out_height, gl::tex_t &&tex) {
-    sws_t sws;
-
-    sws.serial = std::numeric_limits<std::uint64_t>::max();
-
+  viewport_t fit_viewport(int in_width, int in_height, int out_width, int out_height) {
     // Ensure aspect ratio is maintained
     auto scalar = std::fminf(out_width / (float) in_width, out_height / (float) in_height);
     auto out_width_f = in_width * scalar;
     auto out_height_f = in_height * scalar;
 
     // result is always positive
-    auto offsetX_f = (out_width - out_width_f) / 2;
-    auto offsetY_f = (out_height - out_height_f) / 2;
+    return {
+      .width = static_cast<int>(out_width_f),
+      .height = static_cast<int>(out_height_f),
+      .offset_x = static_cast<int>((out_width - out_width_f) / 2),
+      .offset_y = static_cast<int>((out_height - out_height_f) / 2),
+    };
+  }
 
-    sws.out_width = out_width_f;
-    sws.out_height = out_height_f;
+  std::optional<sws_t> sws_t::make_nv12(int in_width, int in_height, int out_width, int out_height, gl::tex_t &&tex) {
+    sws_t sws;
+
+    sws.serial = std::numeric_limits<std::uint64_t>::max();
+
+    const auto viewport = fit_viewport(in_width, in_height, out_width, out_height);
+    sws.out_width = viewport.width;
+    sws.out_height = viewport.height;
 
     sws.in_width = in_width;
     sws.in_height = in_height;
 
-    sws.offsetX = offsetX_f;
-    sws.offsetY = offsetY_f;
+    sws.offsetX = viewport.offset_x;
+    sws.offsetY = viewport.offset_y;
 
     auto width_i = 1.0f / sws.out_width;
 
@@ -1305,23 +1346,16 @@ namespace egl {
 
     sws.serial = std::numeric_limits<std::uint64_t>::max();
 
-    // Ensure aspect ratio is maintained
-    auto scalar = std::fminf(out_width / (float) in_width, out_height / (float) in_height);
-    auto out_width_f = in_width * scalar;
-    auto out_height_f = in_height * scalar;
-
-    // result is always positive
-    auto offsetX_f = out_width - out_width_f;
-    auto offsetY_f = out_height - out_height_f;
-
-    sws.out_width = out_width_f;
-    sws.out_height = out_height_f;
+    const auto viewport = fit_viewport(in_width, in_height, out_width, out_height);
+    sws.out_width = viewport.width;
+    sws.out_height = viewport.height;
 
     sws.in_width = in_width;
     sws.in_height = in_height;
 
-    sws.offsetX = offsetX_f;
-    sws.offsetY = offsetY_f;
+    // Centered: 4:4:4 used to put the whole border on the left and top.
+    sws.offsetX = viewport.offset_x;
+    sws.offsetY = viewport.offset_y;
 
     {
       constexpr std::array<const char *, 5> sources {{

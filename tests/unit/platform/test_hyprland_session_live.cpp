@@ -9,6 +9,9 @@
 
 #ifdef SUNSHINE_BUILD_WAYLAND
 
+  // test includes
+  #include "private_hyprland.h"
+
   // standard includes
   #include <chrono>
   #include <cstdlib>
@@ -27,9 +30,7 @@ namespace {
   class HyprlandSessionLiveTest: public ::testing::Test {
   protected:
     void SetUp() override {
-      const char *private_dir = std::getenv("APOLLO_HEADLESS_HYPRLAND_DIR");
-      const char *runtime_dir = std::getenv("XDG_RUNTIME_DIR");
-      if (!private_dir || !runtime_dir || std::string {private_dir} != runtime_dir || !std::getenv("HYPRLAND_INSTANCE_SIGNATURE")) {
+      if (!test_wl::in_private_hyprland()) {
         GTEST_SKIP() << "needs the private headless Hyprland (scripts/hyprland/test-live.sh)";
       }
       ipc = hyprland::ipc_t::connect();

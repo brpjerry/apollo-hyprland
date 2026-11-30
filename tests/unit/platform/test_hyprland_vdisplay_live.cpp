@@ -11,6 +11,9 @@
 
 #ifdef SUNSHINE_BUILD_WAYLAND
 
+  // test includes
+  #include "private_hyprland.h"
+
   // standard includes
   #include <cstdlib>
   #include <format>
@@ -65,9 +68,7 @@ namespace {
   class HyprlandWorkspaceLiveTest: public ::testing::Test {
   protected:
     void SetUp() override {
-      const char *private_dir = std::getenv("APOLLO_HEADLESS_HYPRLAND_DIR");
-      const char *runtime_dir = std::getenv("XDG_RUNTIME_DIR");
-      if (!private_dir || !runtime_dir || std::string_view {private_dir} != runtime_dir) {
+      if (!test_wl::in_private_hyprland()) {
         GTEST_SKIP() << "Only runs in the private headless Hyprland (scripts/hyprland/test-live.sh)";
       }
       ipc_ = hyprland::ipc_t::connect();

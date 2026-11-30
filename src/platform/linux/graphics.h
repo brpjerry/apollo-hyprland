@@ -6,7 +6,9 @@
 
 // standard includes
 #include <array>
+#include <atomic>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <string_view>
 
@@ -67,7 +69,13 @@ void free_frame(AVFrame *frame);
 using frame_t = util::safe_ptr<AVFrame, &free_frame>;
 
 namespace gl {
-  extern GladGLContext ctx;
+  /**
+   * @brief OpenGL functions and extension flags of the context current on this thread (loaded by egl::make_ctx()).
+   * @details One per thread: capture and encoding run on different threads, and with the system memory bridge on
+   *          different GPUs, so loading the encoder's context must not change the table capture is calling through.
+   *          GL objects must be used and destroyed on the thread whose context created them, as EGL requires anyway.
+   */
+  extern thread_local GladGLContext ctx;
 
   // glEGLImageTargetTexture2DOES (GL_OES_EGL_image) is not part of desktop GL —
   // it is a GLES extension that must be loaded manually via eglGetProcAddress.
@@ -384,6 +392,108 @@ namespace gbm {
 
 namespace egl {
   /**
+   * @brief The EGL functions dma-buf import uses, resolved once for the process and never changed afterwards.
+   * @details eglGetProcAddress() resolves these once; they don't depend on the display (EGL 1.5 and client-extension
+   *          entry points). make_display() checks each display's EGL version and extensions before it is used. glad's
+   *          own table is loaded separately: without a display at startup (platf::init()), then once more, under a lock,
+   *          for the first accepted display (see egl_table_loader_t).
+   */
+  struct dmabuf_functions_t {
+    PFNEGLCREATEIMAGEPROC create_image = nullptr;  ///< eglCreateImage() (EGL 1.5).
+    PFNEGLDESTROYIMAGEPROC destroy_image = nullptr;  ///< eglDestroyImage() (EGL 1.5).
+    PFNEGLQUERYDMABUFFORMATSEXTPROC query_formats = nullptr;  ///< eglQueryDmaBufFormatsEXT().
+    PFNEGLQUERYDMABUFMODIFIERSEXTPROC query_modifiers = nullptr;  ///< eglQueryDmaBufModifiersEXT().
+
+    /**
+     * @brief Whether every function was found.
+     *
+     * @return True when dma-bufs can be imported and queried.
+     */
+    bool complete() const {
+      return create_image && destroy_image && query_formats && query_modifiers;
+    }
+  };
+
+  /**
+   * @brief Resolve the dma-buf functions through a lookup function.
+   *
+   * @param get_proc eglGetProcAddress() or a test double.
+   * @return The functions found.
+   */
+  dmabuf_functions_t resolve_dmabuf_functions(const std::function<void *(const char *)> &get_proc);
+
+  /**
+   * @brief The process's dma-buf functions, resolved with eglGetProcAddress() on first use (thread-safe, once).
+   *
+   * @return Functions that never change afterwards.
+   */
+  const dmabuf_functions_t &dmabuf_functions();
+
+  /**
+   * @brief Loads glad's process-wide EGL function table once, for the first display that can import dma-bufs.
+   * @details Startup loads only EGL 1.0 and client functions (gladLoaderLoadEGL(NULL) in platf::init()); core functions
+   *          such as eglBindAPI() need a display. Loading for every display rewrote the table while other threads called
+   *          through it. Now displays are opened under a lock until the first accepted display has loaded the table;
+   *          after that it never changes, so later displays need no lock. make_display() only accepts EGL 1.5 displays
+   *          with the dma-buf extensions, so the first one's table serves them all.
+   */
+  class egl_table_loader_t {
+  public:
+    /**
+     * @brief Function that loads the table for a display, returning nonzero on success (gladLoaderLoadEGL).
+     */
+    using load_fn = std::function<int(EGLDisplay)>;
+
+    /**
+     * @brief Create a loader.
+     *
+     * @param load Function that loads the table.
+     */
+    explicit egl_table_loader_t(load_fn load):
+        load {std::move(load)} {
+    }
+
+    /**
+     * @brief Lock to hold while opening a display: held until the table is loaded, empty afterwards.
+     *
+     * @return The lock.
+     */
+    [[nodiscard]] std::unique_lock<std::mutex> lock_until_loaded() {
+      std::unique_lock lock {mutex, std::defer_lock};
+      if (!loaded.load(std::memory_order_acquire)) {
+        lock.lock();
+      }
+      return lock;
+    }
+
+    /**
+     * @brief Load the table for an accepted display unless it is loaded already.
+     *
+     * @param display Initialized display.
+     * @param held The lock from lock_until_loaded().
+     * @return True when the table is loaded.
+     */
+    bool ensure_loaded(EGLDisplay display, const std::unique_lock<std::mutex> &held) {
+      if (loaded.load(std::memory_order_acquire)) {
+        return true;
+      }
+      if (!held.owns_lock() || held.mutex() != &mutex) {
+        return false;
+      }
+      if (load(display) == 0) {
+        return false;
+      }
+      loaded.store(true, std::memory_order_release);
+      return true;
+    }
+
+  private:
+    load_fn load;
+    std::mutex mutex;
+    std::atomic<bool> loaded {false};
+  };
+
+  /**
    * @brief Owning pointer for an EGL display connection.
    */
   using display_t = util::dyn_safe_ptr_v2<void, EGLBoolean, &eglTerminate>;
@@ -434,31 +544,31 @@ namespace egl {
 #ifndef DOXYGEN
   KITTY_USING_MOVE_T(rgb_t, rgb_img_t, , {
     if (el.xrgb8) {
-      eglDestroyImage(el.display, el.xrgb8);
+      dmabuf_functions().destroy_image(el.display, el.xrgb8);
     }
   });
 
   KITTY_USING_MOVE_T(nv12_t, nv12_img_t, , {
     if (el.r8) {
-      eglDestroyImage(el.display, el.r8);
+      dmabuf_functions().destroy_image(el.display, el.r8);
     }
 
     if (el.bg88) {
-      eglDestroyImage(el.display, el.bg88);
+      dmabuf_functions().destroy_image(el.display, el.bg88);
     }
   });
 
   KITTY_USING_MOVE_T(yuv444_t, yuv444_img_t, , {
     if (el.r8) {
-      eglDestroyImage(el.display, el.r8);
+      dmabuf_functions().destroy_image(el.display, el.r8);
     }
 
     if (el.g8) {
-      eglDestroyImage(el.display, el.g8);
+      dmabuf_functions().destroy_image(el.display, el.g8);
     }
 
     if (el.b8) {
-      eglDestroyImage(el.display, el.b8);
+      dmabuf_functions().destroy_image(el.display, el.b8);
     }
   });
 
@@ -653,6 +763,35 @@ namespace egl {
     /// when the stream is HDR. 0: the image is already in the stream's transfer function (e.g. a PQ framebuffer).
     float sdr_white_nits {0};
   };
+
+  /**
+   * @brief A captured frame in system memory (8-bit BGRA) that the GL converter can turn into an HDR stream.
+   */
+  struct ram_img_t: public platf::img_t {
+    /// Same as img_descriptor_t::sdr_white_nits: where the frame's SDR white lands in an HDR stream, 0 for no conversion.
+    float sdr_white_nits {0};
+  };
+
+  /**
+   * @brief Where a scaled image lands in the output frame.
+   */
+  struct viewport_t {
+    int width;  ///< Scaled image width.
+    int height;  ///< Scaled image height.
+    int offset_x;  ///< Left border.
+    int offset_y;  ///< Top border.
+  };
+
+  /**
+   * @brief Scale an image into a frame keeping its aspect ratio, centered with equal borders on both sides.
+   *
+   * @param in_width Image width.
+   * @param in_height Image height.
+   * @param out_width Frame width.
+   * @param out_height Frame height.
+   * @return Size and position of the scaled image.
+   */
+  viewport_t fit_viewport(int in_width, int in_height, int out_width, int out_height);
 
   /**
    * @brief EGL/OpenGL scaler and colorspace conversion pipeline.

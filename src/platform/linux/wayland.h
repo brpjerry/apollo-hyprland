@@ -490,6 +490,7 @@ namespace wl {
       WAITING,  ///< Waiting for a frame
       READY,  ///< Frame is ready
       REINIT,  ///< Reinitialize the frame
+      FAILED,  ///< No usable buffer type, and reopening the display would not offer one: stop capturing
     };
 
     dmabuf_t();
@@ -632,6 +633,19 @@ namespace wl {
     const std::map<std::uint32_t, std::vector<std::uint64_t>> *encoder_modifiers {nullptr};  ///< Optional encoder modifiers for intersection.
     bool prefer_linear_copy {false};  ///< Allocate linear copy buffers for cross-GPU encode import.
     bool gbm_failed {false};  ///< Stay on SHM after DMA-BUF allocation, import or copy fails.
+    bool had_frame {false};  ///< A frame was captured: the stream worked, so later failures are worth a reopen.
+
+    /**
+     * @brief Status for a buffer mismatch: FAILED on a capture that never produced a frame and never failed a
+     *        DMA-BUF attempt (a reopened display would be offered the same), REINIT on one that worked or whose
+     *        DMA-BUF attempt failed (something changed or may be temporary, and a reopen can recover; the reinit
+     *        budget bounds repeats).
+     *
+     * @return FAILED or REINIT.
+     */
+    status_e mismatch_status() const {
+      return (had_frame || gbm_failed) ? REINIT : FAILED;
+    }
 
     struct {
       bool supported {false};
@@ -1251,6 +1265,17 @@ namespace wl {
   bool read_buffer(egl::display_t::pointer egl_display, const capture_buffer_t &buffer, platf::img_t &img, bool y_invert);
 
   /**
+   * @brief Copies the newest system memory frame into another image to repeat it while the screen is idle.
+   * @details The SDR white level (egl::ram_img_t) goes along with the pixels; without it the repeat of an HDR output's
+   *          frame would reach the client unconverted.
+   * @param from Frame to repeat.
+   * @param to Image to fill.
+   * @param width Width in pixels to copy.
+   * @param height Rows to copy.
+   */
+  void repeat_ram_frame(const platf::img_t &from, platf::img_t &to, std::size_t width, std::size_t height);
+
+  /**
    * @brief Hands the ready dma-buf in `slot` to the encoder through an egl::img_descriptor_t.
    * @details The image gets duplicated file descriptors, and the slot is not reused while anyone besides
    *          the capture image pool still holds the image.
@@ -1264,6 +1289,9 @@ namespace wl {
   struct ext_options_t {
     /// Use shared memory buffers for system memory capture even when dma-bufs are possible.
     bool prefer_shm {false};
+    /// Capture into system memory even when the encoder could take video memory frames, as it must when the capture
+    /// GPU is not the CUDA device (the GPU -> RAM -> GPU bridge).
+    bool system_memory {false};
   };
 
   /**

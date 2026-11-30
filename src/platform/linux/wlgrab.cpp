@@ -339,7 +339,7 @@ namespace wl {
   /**
    * @brief Captured frame buffer shared between capture and encode stages.
    */
-  struct img_t: public platf::img_t {
+  struct img_t: public egl::ram_img_t {
     /**
      * @brief Destroy the Wayland capture image.
      */
@@ -467,6 +467,10 @@ namespace wl {
      * @return Final capture status when callbacks stop capture or the display needs reinitialization.
      */
     int dummy_img(platf::img_t *img) override {
+      // The encoder sends a dummy frame before the first capture: it must not show old heap contents.
+      if (img && img->data) {
+        std::memset(img->data, 0, static_cast<std::size_t>(img->row_pitch) * img->height);
+      }
       return 0;
     }
 
@@ -537,6 +541,17 @@ namespace wl {
         }
       } while (dmabuf.status == dmabuf_t::WAITING);
 
+      // Reopening the display would offer the same buffers: fail once instead of reinitializing in a loop.
+      if (dmabuf.status == dmabuf_t::FAILED) {
+        BOOST_LOG(error) << "[wlgrab] The compositor offers no buffer this capture can use; stopping"sv;
+        return platf::capture_e::capture_error;
+      }
+
+      // No copy completed (e.g. a failed DMA-BUF attempt whose SHM offer can't be used): reopen without counting a frame.
+      if (dmabuf.status == dmabuf_t::REINIT) {
+        return platf::capture_e::reinit;
+      }
+
       auto current_frame = dmabuf.current_frame;
       ++stats.frames_captured;
 
@@ -544,10 +559,7 @@ namespace wl {
       next_request = next_damage_request(next_request, frame_time, delay);
       have_frame = true;
 
-      if (
-        dmabuf.status == dmabuf_t::REINIT ||
-        capture_needs_reinit(current_frame->sd.width, current_frame->sd.height, width, height, monitor->viewport.transform, transform)
-      ) {
+      if (capture_needs_reinit(current_frame->sd.width, current_frame->sd.height, width, height, monitor->viewport.transform, transform)) {
         return platf::capture_e::reinit;
       }
 
@@ -717,6 +729,7 @@ namespace wl {
           return platf::capture_e::reinit;
         }
 
+        set_sdr_white(*img_out);
         img_out->frame_timestamp = current_frame->frame_timestamp;
 
         return platf::capture_e::ok;
@@ -753,9 +766,21 @@ namespace wl {
         flip_rows(*img_out);
       }
 
+      set_sdr_white(*img_out);
       img_out->frame_timestamp = current_frame->frame_timestamp;
 
       return platf::capture_e::ok;
+    }
+
+    /**
+     * @brief Record where the frame's SDR white lands in an HDR stream (see egl::ram_img_t).
+     *
+     * @param img Frame just captured.
+     */
+    void set_sdr_white(platf::img_t &img) const {
+      if (auto ram = dynamic_cast<egl::ram_img_t *>(&img)) {
+        ram->sdr_white_nits = color.sdr_white_nits();
+      }
     }
 
     /**
@@ -768,6 +793,19 @@ namespace wl {
      */
     int init(platf::mem_type_e hwdevice_type, const std::string &display_name, const ::video::config_t &config) {
       if (wlr_t::init(hwdevice_type, display_name, config)) {
+        return -1;
+      }
+#ifdef SUNSHINE_BUILD_CUDA
+      // NVENC's 10-bit system memory frames go through the GL converter (make_avcodec_encode_device()), which converts
+      // the SDR frames of an HDR output to PQ. VAAPI's system memory path could too, but is unverified; software
+      // encoders can't, and neither can FFmpeg's NVENC in builds without CUDA (no GL converter).
+      hdr_frames = hwdevice_type == platf::mem_type_e::cuda;
+#endif
+
+      // Like ext: an SHM buffer of this size can't be made either (wl_shm pools are int-sized), and falling back to it
+      // would reinitialize the capture over and over.
+      if (!fits_gl_readback(width, height)) {
+        BOOST_LOG(error) << "[wlgrab] Output "sv << width << 'x' << height << " is too large to capture into system memory"sv;
         return -1;
       }
 
@@ -806,7 +844,7 @@ namespace wl {
 
 #ifdef SUNSHINE_BUILD_CUDA
       if (mem_type == platf::mem_type_e::cuda) {
-        return cuda::make_avcodec_encode_device(width, height, false);
+        return cuda::make_avcodec_ram_encode_device(width, height, pix_fmt);
       }
 #endif
 
@@ -824,7 +862,7 @@ namespace wl {
       img->height = height;
       img->pixel_pitch = 4;
       img->row_pitch = img->pixel_pitch * width;
-      img->data = new std::uint8_t[height * img->row_pitch];
+      img->data = new std::uint8_t[static_cast<std::size_t>(img->row_pitch) * height];
 
       return img;
     }

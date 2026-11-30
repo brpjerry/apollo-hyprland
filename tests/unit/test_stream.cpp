@@ -30,6 +30,7 @@
 #include <src/crypto.h>
 #include <src/network.h>
 #include <src/process.h>
+#include <src/thread_safe.h>
 #include <src/utility.h>
 
 namespace stream {
@@ -38,6 +39,8 @@ namespace stream {
   std::optional<std::uint8_t> server_cmd_index(std::string_view payload);
   void spawn_client_commands(const std::list<crypto::command_entry_t> &cmd_list, std::string_view kind);
   bool test_receive_ping_endpoints(bool session_id_pings);
+  std::pair<std::int64_t, std::int64_t> merge_ref_frame_invalidation(const std::optional<std::pair<std::int64_t, std::int64_t>> &pending, std::pair<std::int64_t, std::int64_t> report);
+  std::optional<std::pair<std::int64_t, std::int64_t>> parse_ref_frame_invalidation(std::string_view payload);
 
   namespace fec {
     /**
@@ -50,9 +53,54 @@ namespace stream {
   }  // namespace fec
 }  // namespace stream
 
+// Bugs caught: 0, False positives: 0
+TEST(StreamRefFrameInvalidationTests, MergingKeepsThePendingReportVisible) {
+  // The encoder polls with try_pop(); the merge must happen under the event's lock, never leaving it empty.
+  safe::event_t<std::pair<std::int64_t, std::int64_t>> events;
+  events.raise(std::make_pair<std::int64_t, std::int64_t>(10, 12));
+  events.raise_merged(std::make_pair<std::int64_t, std::int64_t>(20, 21), stream::merge_ref_frame_invalidation);
+  const auto merged = events.try_pop();
+  ASSERT_TRUE(merged);
+  EXPECT_EQ(*merged, (std::pair<std::int64_t, std::int64_t> {10, 21}));
+  EXPECT_FALSE(events.try_pop());
+
+  // Nothing pending: the report as it is.
+  events.raise_merged(std::make_pair<std::int64_t, std::int64_t>(30, 30), stream::merge_ref_frame_invalidation);
+  EXPECT_EQ(events.try_pop(), (std::optional<std::pair<std::int64_t, std::int64_t>> {{30, 30}}));
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(StreamRefFrameInvalidationTests, ASecondLossReportKeepsTheFirstPendingRange) {
+  // Nothing pending: the report as it is.
+  EXPECT_EQ(stream::merge_ref_frame_invalidation(std::nullopt, {10, 12}), (std::pair<std::int64_t, std::int64_t> {10, 12}));
+  // Frames 10-12 still wait for the encoder when 20-21 are reported lost too: both must be invalidated.
+  EXPECT_EQ(stream::merge_ref_frame_invalidation(std::pair<std::int64_t, std::int64_t> {10, 12}, {20, 21}), (std::pair<std::int64_t, std::int64_t> {10, 21}));
+  // A reversed (invalid) report must not be hidden in a valid-looking range: the encoder answers it with an IDR frame.
+  EXPECT_EQ(stream::merge_ref_frame_invalidation(std::pair<std::int64_t, std::int64_t> {10, 10}, {11, 10}), (std::pair<std::int64_t, std::int64_t> {11, 10}));
+  EXPECT_EQ(stream::merge_ref_frame_invalidation(std::pair<std::int64_t, std::int64_t> {11, 10}, {10, 10}), (std::pair<std::int64_t, std::int64_t> {11, 10}));
+  // Reports can arrive out of order.
+  EXPECT_EQ(stream::merge_ref_frame_invalidation(std::pair<std::int64_t, std::int64_t> {20, 21}, {10, 12}), (std::pair<std::int64_t, std::int64_t> {10, 21}));
+}
+
 /**
  * @brief Preserve the 8-bit shard limits for disabled, default, and maximum FEC.
  */
+// Bugs caught: 0, False positives: 0
+TEST(StreamRefFrameInvalidationTests, ParsesUnalignedLittleEndianFrameNumbers) {
+  // One leading byte puts both frame numbers off an 8-byte boundary, as after the packet type on the wire.
+  const std::array<unsigned char, 17> wire {0xff, 0x0a, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x01, 0, 0, 0, 0, 0, 0};
+  const std::string_view payload {reinterpret_cast<const char *>(wire.data()) + 1, 16};
+  EXPECT_EQ(stream::parse_ref_frame_invalidation(payload), (std::pair<std::int64_t, std::int64_t> {10, 0x102}));
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(StreamRefFrameInvalidationTests, RejectsAPayloadShorterThanTwoFrameNumbers) {
+  const std::array<char, 16> wire {};
+  EXPECT_EQ(stream::parse_ref_frame_invalidation({wire.data(), 15}), std::nullopt);
+  EXPECT_EQ(stream::parse_ref_frame_invalidation({}), std::nullopt);
+  EXPECT_TRUE(stream::parse_ref_frame_invalidation({wire.data(), 16}));
+}
+
 TEST(StreamFecTests, PreservesVideoShardLimits) {
   EXPECT_EQ(stream::fec::max_data_shards(0), 255);
   EXPECT_EQ(stream::fec::max_data_shards(20), 212);

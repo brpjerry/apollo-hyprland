@@ -1496,7 +1496,10 @@ namespace pipewire {
 
       auto egl_display = egl::make_display(wl_display.get());
       if (!egl_display) {
-        return -1;
+        // make_display() refuses displays that can't import dma-bufs: offer none, so memory buffers are negotiated.
+        BOOST_LOG(info) << "[pipewire] DMA-BUF unavailable, using memory buffers"sv;
+        n_dmabuf_infos = 0;
+        return 0;
       }
 
       // Detect if this is a pure NVIDIA system (not hybrid Intel+NVIDIA)

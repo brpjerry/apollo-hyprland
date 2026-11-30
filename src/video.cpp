@@ -894,7 +894,61 @@ namespace video {
     PARALLEL_ENCODING | REF_FRAMES_INVALIDATION | YUV444_SUPPORT | ASYNC_TEARDOWN  // flags
   };
 #elif !defined(__APPLE__)
+  /**
+   * @brief Native NVENC on Linux: the capture backend's CUDA converter writes frames that NVENC reads directly.
+   *
+   * Unlike FFmpeg's nvenc encoders it supports reference frame invalidation, so lost frames are recovered
+   * without an IDR frame. Teardown stays synchronous: the converter's GL and CUDA state belongs to the encoding thread.
+   */
   encoder_t nvenc {
+    "nvenc"sv,
+    std::make_unique<encoder_platform_formats_nvenc>(
+      platf::mem_type_e::cuda,
+      platf::pix_fmt_e::nv12,
+      platf::pix_fmt_e::p010,
+      platf::pix_fmt_e::yuv444p,
+      platf::pix_fmt_e::yuv444p16
+    ),
+    {
+      {},  // Common options
+      {},  // SDR-specific options
+      {},  // HDR-specific options
+      {},  // YUV444 SDR-specific options
+      {},  // YUV444 HDR-specific options
+      {},  // Fallback options
+      "av1_nvenc"s,
+      {},  // capabilities
+    },
+    {
+      {},  // Common options
+      {},  // SDR-specific options
+      {},  // HDR-specific options
+      {},  // YUV444 SDR-specific options
+      {},  // YUV444 HDR-specific options
+      {},  // Fallback options
+      "hevc_nvenc"s,
+      {},  // capabilities
+    },
+    {
+      {},  // Common options
+      {},  // SDR-specific options
+      {},  // HDR-specific options
+      {},  // YUV444 SDR-specific options
+      {},  // YUV444 HDR-specific options
+      {},  // Fallback options
+      "h264_nvenc"s,
+      {},  // capabilities
+    },
+    {},  // MPEG-2
+    {},  // H.263+
+    PARALLEL_ENCODING | REF_FRAMES_INVALIDATION | YUV444_SUPPORT  // flags
+  };
+
+  /**
+   * @brief NVENC through FFmpeg, also named "nvenc": used when the native encoder can't be created (e.g. the driver
+   *        library can't be loaded).
+   */
+  encoder_t nvenc_ffmpeg {
     "nvenc"sv,
     std::make_unique<encoder_platform_formats_avcodec>(
   #ifdef _WIN32
@@ -1643,8 +1697,12 @@ namespace video {
 #endif
 
   static const std::vector encoders {
-#ifndef __APPLE__
+#if defined(_WIN32) || (defined(__linux__) && defined(SUNSHINE_BUILD_CUDA))
+    // Native NVENC on Linux needs the CUDA converters; without them it can only fail its probe.
     &nvenc,
+#endif
+#if !defined(_WIN32) && !defined(__APPLE__)
+    &nvenc_ffmpeg,
 #endif
 #ifdef _WIN32
     &quicksync,
@@ -1916,14 +1974,19 @@ namespace video {
     // A session on a virtual display captures that display and nothing else, also after a reinit; monitor switches
     // don't apply to it.
     const auto pinned_display = pinned_capture_display();
+    // The output this worker captures. Other workers (one per encoder backend) can publish another one in
+    // proc::proc.display_name, so the reinitialization budget compares with this instead.
+    std::string captured_output;
     if (!pinned_display.empty()) {
       disp = open_pinned_display(encoder.platform_formats->dev_type, pinned_display, capture_ctxs.front().config);
       if (!disp) {
         return;
       }
       applied_display_generation = capture_display_switches().poll(switch_display_event).generation;
+      captured_output = pinned_display;
     } else if (!proc::proc.display_name.empty()) {
-      disp = platf::display(encoder.platform_formats->dev_type, proc::proc.display_name, capture_ctxs.front().config);
+      captured_output = proc::proc.display_name;
+      disp = platf::display(encoder.platform_formats->dev_type, captured_output, capture_ctxs.front().config);
     }
     if (!disp) {
       // Get all the monitor names now, rather than at boot, to
@@ -1933,6 +1996,7 @@ namespace video {
       disp = platf::display(encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
       if (disp) {
         proc::proc.display_name = display_names[display_p];
+        captured_output = display_names[display_p];
       } else {
         return;
       }
@@ -2041,10 +2105,18 @@ namespace video {
     platf::set_thread_name("video::capture");
     platf::adjust_thread_priority(platf::thread_priority_e::critical);
 
+    // Five reopens in a row of the same display without a single frame: the backend fails the same way every time.
+    constexpr int max_reinits = 5;
+    reinit_budget_t reinit_budget {max_reinits};
+
     while (capture_ctx_queue->running()) {
       bool artificial_reinit = false;
 
-      auto push_captured_image_callback = [&capture_ctxs, &capture_ctx_queue, &switch_display_event, &applied_display_generation, &artificial_reinit, &pinned_display](std::shared_ptr<platf::img_t> &&img, bool frame_captured) {
+      auto push_captured_image_callback = [&capture_ctxs, &capture_ctx_queue, &switch_display_event, &applied_display_generation, &artificial_reinit, &pinned_display, &reinit_budget](std::shared_ptr<platf::img_t> &&img, bool frame_captured) {
+        if (frame_captured && img) {
+          reinit_budget.frame_captured();
+        }
+
         KITTY_WHILE_LOOP(auto capture_ctx = std::begin(capture_ctxs), capture_ctx != std::end(capture_ctxs), {
           if (!capture_ctx->images->running()) {
             capture_ctx = capture_ctxs.erase(capture_ctx);
@@ -2082,7 +2154,9 @@ namespace video {
 
       auto status = disp->capture(push_captured_image_callback, pull_free_image_callback, &display_cursor);
 
-      if (artificial_reinit && status != platf::capture_e::capture_error) {
+      // A display switch reinitializes on purpose; only the backend's own reinitializations use up the budget.
+      const bool switching_display = artificial_reinit && status != platf::capture_e::capture_error;
+      if (switching_display) {
         status = platf::capture_e::reinit;
 
         artificial_reinit = false;
@@ -2091,6 +2165,16 @@ namespace video {
       switch (status) {
         case platf::capture_e::reinit:
           {
+            if (!switching_display && !reinit_budget.allow_reinit()) {
+              // A pending switch to another display gets its own tries: the backend may have returned before the
+              // capture callback could notice the request.
+              const bool switch_pending = pinned_display.empty() &&
+                                          capture_display_switches().poll(switch_display_event).generation != applied_display_generation;
+              if (!switch_pending) {
+                BOOST_LOG(error) << "Capture reinitialized "sv << max_reinits << " times in a row without producing a frame; stopping it"sv;
+                return;
+              }
+            }
             reinit_event.raise(true);
 
             // Some classes of images contain references to the display --> display won't delete unless img is deleted
@@ -2142,6 +2226,12 @@ namespace video {
               // reset_display() will sleep between retries
               reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
               if (disp) {
+                // Another output (switched to, or picked after the previous one disappeared): its own failures count,
+                // not the previous output's. Reopening the same output keeps its count, whatever was requested.
+                if (display_names[display_p] != captured_output) {
+                  reinit_budget = reinit_budget_t {max_reinits};
+                  captured_output = display_names[display_p];
+                }
                 proc::proc.display_name = display_names[display_p];
                 break;
               }
@@ -2922,10 +3012,9 @@ namespace video {
     while (true) {
       bool requested_idr_frame = false;
 
-      while (invalidate_ref_frames_events->peek()) {
-        if (auto frames = invalidate_ref_frames_events->pop(0ms)) {
-          session->invalidate_ref_frames(frames->first, frames->second);
-        }
+      // Taken under the event's lock: the control thread merges new loss reports into a pending one (raise_merged()).
+      while (auto frames = invalidate_ref_frames_events->try_pop()) {
+        session->invalidate_ref_frames(frames->first, frames->second);
       }
 
       if (idr_events->peek()) {
@@ -3504,6 +3593,7 @@ namespace video {
    */
   enum validate_flag_e {
     VUI_PARAMS = 0x01,  ///< VUI parameters
+    REF_FRAMES_INVALIDATED = 0x02,  ///< The created encoder can invalidate reference frames.
   };
 
   /**
@@ -3519,6 +3609,8 @@ namespace video {
     if (!encode_device) {
       return -1;
     }
+    // Owned by the session from here on; it tells whether the driver can invalidate reference frames.
+    const auto *nvenc_device = dynamic_cast<const platf::nvenc_encode_device_t *>(encode_device.get());
 
     auto session = make_encode_session(disp.get(), encoder, config, disp->width, disp->height, std::move(encode_device));
     if (!session) {
@@ -3550,6 +3642,10 @@ namespace video {
     }
 
     int flag = 0;
+
+    if (nvenc_device && nvenc_device->nvenc && nvenc_device->nvenc->supports_ref_frame_invalidation()) {
+      flag |= REF_FRAMES_INVALIDATED;
+    }
 
     // This check only applies for H.264 and HEVC
     if (config.videoFormat <= 1) {
@@ -3653,6 +3749,7 @@ namespace video {
 
     std::vector<std::pair<validate_flag_e, encoder_t::flag_e>> packet_deficiencies {
       {VUI_PARAMS, encoder_t::VUI_PARAMETERS},
+      {REF_FRAMES_INVALIDATED, encoder_t::REF_FRAME_INVALIDATION},
     };
 
     for (auto [validate_flag, encoder_flag] : packet_deficiencies) {
@@ -3827,9 +3924,14 @@ namespace video {
     last_encoder_probe_supported_dynamic_range_yuv444_for_codec = {};
   }
 
-  void record_encoder_probe_results(const encoder_t &encoder) {
+  void record_encoder_probe_results(const encoder_t &encoder, bool legacy_codecs_offered) {
     probed_codec_modes().h264 = encoder.h264[encoder_t::PASSED];
-    last_encoder_probe_supported_ref_frames_invalidation = (encoder.flags & REF_FRAMES_INVALIDATION);
+    // One bit for the whole stream: only when every codec that may be offered can do it, as the driver reported.
+    // MPEG-2 and H.263+ come from FFmpeg encoders, which answer an invalidation request with an IDR frame.
+    last_encoder_probe_supported_ref_frames_invalidation = (encoder.flags & REF_FRAMES_INVALIDATION) && !legacy_codecs_offered &&
+                                                           std::ranges::all_of(std::array {&encoder.h264, &encoder.hevc, &encoder.av1}, [](const auto *codec) {
+                                                             return !(*codec)[encoder_t::PASSED] || (*codec)[encoder_t::REF_FRAME_INVALIDATION];
+                                                           });
     last_encoder_probe_supported_yuv444_for_codec[0] = encoder.h264[encoder_t::PASSED] &&
                                                        encoder.h264[encoder_t::YUV444];
     last_encoder_probe_supported_yuv444_for_codec[1] = encoder.hevc[encoder_t::PASSED] &&
@@ -3931,10 +4033,11 @@ namespace video {
         auto encoder = *pos;
 
         if (encoder->name == config::video.encoder) {
-          // Remove the encoder from the list entirely if it fails validation
+          // Remove the encoder from the list entirely if it fails validation. Keep looking: on Linux the FFmpeg
+          // NVENC encoder shares the native one's name and takes over when the native one doesn't work.
           if (!validate_encoder(*encoder, previous_encoder && previous_encoder != encoder)) {
             pos = encoder_list.erase(pos);
-            break;
+            continue;
           }
 
           // We will return an encoder here even if it fails one of the codec requirements specified by the user
@@ -4073,7 +4176,7 @@ namespace video {
     if (chosen_encoder) {
       auto &encoder = *chosen_encoder;
 
-      record_encoder_probe_results(encoder);
+      record_encoder_probe_results(encoder, codec_encoders[format_mpeg2] || codec_encoders[format_h263p]);
 
       BOOST_LOG(debug) << "------  h264 ------"sv;
       for (int x = 0; x < encoder_t::MAX_FLAGS; ++x) {

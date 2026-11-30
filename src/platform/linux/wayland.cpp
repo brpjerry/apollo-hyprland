@@ -739,8 +739,17 @@ namespace wl {
   // SHM creation helper
   void dmabuf_t::create_and_copy_shm(zwlr_screencopy_frame_v1 *frame) {
     auto needed = shm_buffer_size(shm_info.format, shm_info.width, shm_info.height, shm_info.stride);
-
-    if (!needed || !init_shm(*needed)) {
+    if (!needed) {
+      // A format this capture can't convert (e.g. RGB565), or a size no wl_shm pool can hold. mismatch_status() decides
+      // whether a reopen can recover.
+      BOOST_LOG(error) << "[wayland] Unusable SHM buffer: format 0x"sv << std::hex << shm_info.format << std::dec << ", "sv
+                       << shm_info.width << 'x' << shm_info.height << " stride "sv << shm_info.stride;
+      zwlr_screencopy_frame_v1_destroy(frame);
+      status = mismatch_status();
+      return;
+    }
+    if (!init_shm(*needed)) {
+      // Creating or mapping the memory failed; that can work again later.
       zwlr_screencopy_frame_v1_destroy(frame);
       status = REINIT;
       return;
@@ -1001,7 +1010,7 @@ namespace wl {
         return;
       }
 
-      // GBM allocation is not going to start working later on, so stop retrying it
+      // Don't retry GBM on this display; a reopened one tries again
       gbm_failed = true;
       cleanup_gbm();
 
@@ -1011,15 +1020,18 @@ namespace wl {
         return;
       }
 
+      // GBM allocation and export failures can be temporary (e.g. memory pressure): reopen and try again.
       BOOST_LOG(error) << "[wayland] DMA-BUF capture failed and no SHM fallback is available"sv;
       zwlr_screencopy_frame_v1_destroy(frame);
       status = REINIT;
     } else if (shm_info.supported && shm.interface) {
       create_and_copy_shm(frame);
     } else {
+      // E.g. dma-bufs refused (an EGL display that can't import them) and no SHM: the same again after a reopen, unless
+      // the capture worked before and something changed.
       BOOST_LOG(error) << "[wayland] No supported buffer types"sv;
       zwlr_screencopy_frame_v1_destroy(frame);
-      status = REINIT;
+      status = mismatch_status();
     }
   }
 
@@ -1118,6 +1130,8 @@ namespace wl {
     zwlr_screencopy_frame_v1_destroy(frame);
     pending_copy = nullptr;
     status = READY;
+    // Only a completed frame shows the stream works (cancel() also sets READY).
+    had_frame = true;
   }
 
   // Failed callback
@@ -1847,6 +1861,14 @@ namespace wl {
     }
 
     return true;
+  }
+
+  void repeat_ram_frame(const platf::img_t &from, platf::img_t &to, std::size_t width, std::size_t height) {
+    copy_rows(from.data, from.row_pitch, to.data, to.row_pitch, width * 4, height, false);
+    if (auto *ram = dynamic_cast<egl::ram_img_t *>(&to)) {
+      const auto *source = dynamic_cast<const egl::ram_img_t *>(&from);
+      ram->sdr_white_nits = source ? source->sdr_white_nits : 0;
+    }
   }
 
   bool hand_over_buffer(buffer_pool_t &pool, std::size_t slot, const std::shared_ptr<platf::img_t> &img_out, std::uint64_t sequence, bool y_invert) {

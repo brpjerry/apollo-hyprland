@@ -1,9 +1,8 @@
 /**
  * @file tests/unit/platform/test_wayland_live.cpp
  * @brief Wayland output enumeration, selection and capture against the running compositor.
- * @details Skipped unless WAYLAND_DISPLAY points at a compositor with wlr-screencopy or ext-image-copy-capture
- *          (e.g. Hyprland, Sway). Tests that need a headless output also need Hyprland (they create and remove
- *          APOLLO-TEST-* outputs).
+ * @details Only runs in the private headless Hyprland of scripts/hyprland/test-live.sh (the tests create and remove
+ *          APOLLO-TEST-* outputs), with wlr-screencopy or ext-image-copy-capture.
  *          Set APOLLO_TEST_EXPECT_OUTPUTS to a comma separated list of output names that must be present.
  *          Set APOLLO_TEST_BENCHMARK=1 to measure capture rates of a 3840x2160@120 headless output.
  */
@@ -33,8 +32,9 @@ namespace platf {
 namespace {
   struct WaylandLiveTest: PlatformTestSuite {
     void SetUp() override {
-      if (!std::getenv("WAYLAND_DISPLAY")) {
-        GTEST_SKIP() << "WAYLAND_DISPLAY is not set";
+      // Creates or reconfigures outputs: never on the desktop session.
+      if (!test_wl::in_private_hyprland()) {
+        GTEST_SKIP() << "Needs the private headless Hyprland of scripts/hyprland/test-live.sh";
       }
       names = platf::display_names(platf::mem_type_e::system);
       if (names.empty()) {
@@ -281,8 +281,9 @@ namespace {
 
   struct ExtCaptureLiveTest: PlatformTestSuite, testing::WithParamInterface<ext_case_t> {
     void SetUp() override {
-      if (!std::getenv("WAYLAND_DISPLAY")) {
-        GTEST_SKIP() << "WAYLAND_DISPLAY is not set";
+      // Creates or reconfigures outputs: never on the desktop session.
+      if (!test_wl::in_private_hyprland()) {
+        GTEST_SKIP() << "Needs the private headless Hyprland of scripts/hyprland/test-live.sh";
       }
       if (platf::ext_display_names().empty()) {
         GTEST_SKIP() << "The compositor does not support ext-image-copy-capture";
@@ -346,18 +347,17 @@ TEST_P(ExtCaptureLiveTest, CapturesHeadlessOutputIntoReusedBuffers) {
 }
 
 // Bugs caught: 0, False positives: 0
-TEST_P(ExtCaptureLiveTest, CapturesDP3) {
-  auto names = platf::ext_display_names();
-  if (std::find(names.begin(), names.end(), "DP-3") == names.end()) {
-    GTEST_SKIP() << "No DP-3 output";
-  }
-
-  auto disp = make("DP-3");
+TEST_P(ExtCaptureLiveTest, CapturesAnExistingOutput) {
+  // One of the outputs the harness starts with, which nothing redraws (DP-3 used to be checked here, on the desktop).
+  const auto names = platf::ext_display_names();
+  ASSERT_FALSE(names.empty());
+  const auto &name = names.front();
+  auto disp = make(name);
   ASSERT_TRUE(disp);
 
-  // DP-3 may be static: frames are then repeats of the last capture (every 100 ms).
+  // A static output: after the first capture, frames are repeats of it (every 100 ms).
   auto run = run_capture(*disp, GetParam().mem_type, 10, 5s);
-  std::cout << "DP-3 " << GetParam().name << ": " << disp->width << 'x' << disp->height << ", " << run.frames << " frames, captured "
+  std::cout << name << ' ' << GetParam().name << ": " << disp->width << 'x' << disp->height << ", " << run.frames << " frames, captured "
             << run.stats.frames_captured << ", buffers allocated " << run.stats.buffers_allocated << std::endl;
 
   EXPECT_EQ(run.status, platf::capture_e::ok);
@@ -534,8 +534,9 @@ INSTANTIATE_TEST_SUITE_P(Wayland, ExtCaptureLiveTest, testing::ValuesIn(ext_case
 
 // Bugs caught: 0, False positives: 0
 TEST(WaylandColorLiveTest, ReadsHdrStateAndMetadataOfAnOutput) {
-  if (!std::getenv("WAYLAND_DISPLAY")) {
-    GTEST_SKIP() << "WAYLAND_DISPLAY is not set";
+  // Creates and reconfigures an output: never on the desktop session.
+  if (!test_wl::in_private_hyprland()) {
+    GTEST_SKIP() << "Needs the private headless Hyprland of scripts/hyprland/test-live.sh";
   }
   if (std::getenv("APOLLO_SKIP_LIVE_HYPRLAND")) {
     GTEST_SKIP() << "APOLLO_SKIP_LIVE_HYPRLAND is set";
@@ -630,8 +631,9 @@ TEST_F(WaylandLiveTest, ExtAndWlrReportTheSameGeometry) {
 namespace {
   struct WlrCaptureLiveTest: PlatformTestSuite, testing::WithParamInterface<platf::mem_type_e> {
     void SetUp() override {
-      if (!std::getenv("WAYLAND_DISPLAY")) {
-        GTEST_SKIP() << "WAYLAND_DISPLAY is not set";
+      // Creates or reconfigures outputs: never on the desktop session.
+      if (!test_wl::in_private_hyprland()) {
+        GTEST_SKIP() << "Needs the private headless Hyprland of scripts/hyprland/test-live.sh";
       }
     }
   };
