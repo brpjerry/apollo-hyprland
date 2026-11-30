@@ -95,7 +95,7 @@ namespace pipewire {
   struct stream_data_t {
     struct pw_stream *stream;  ///< PipeWire stream handle used for screencast frames.
     struct spa_hook stream_listener;  ///< Hook registering callbacks on the PipeWire stream.
-    struct spa_video_info format;  ///< Negotiated PipeWire video format.
+    struct spa_video_info format {};  ///< Negotiated PipeWire video format.
     struct pw_buffer *current_buffer;  ///< PipeWire buffer currently exposed to the capture thread.
     uint64_t drm_format;  ///< DRM format.
     std::shared_ptr<shared_state_t> shared;  ///< State shared between PipeWire callbacks and the capture backend.
@@ -229,11 +229,16 @@ namespace pipewire {
      * @return True when Sunshine pacing is required.
      */
     bool is_pacing_required(AVRational requested_framerate, std::chrono::nanoseconds requested_delay) {
-      AVRational negotiated_rate =
-        {
-          static_cast<int32_t>(stream_data.format.info.raw.max_framerate.num),
-          static_cast<int32_t>(stream_data.format.info.raw.max_framerate.denom)
-      };
+      // The producer thread writes the format: read it under the loop lock.
+      pw_thread_loop_lock(loop);
+      const auto rate = stream_data.format.info.raw.max_framerate;
+      pw_thread_loop_unlock(loop);
+      if (rate.denom == 0) {
+        // Not negotiated yet: pace at the requested rate rather than capture every frame of a faster source.
+        BOOST_LOG(info) << "[pipewire] Sunshine frame pacing: enabled (rate not negotiated yet)"sv;
+        return true;
+      }
+      const AVRational negotiated_rate {static_cast<int32_t>(rate.num), static_cast<int32_t>(rate.denom)};
       int rate_comparison = av_cmp_q(negotiated_rate, requested_framerate);
       bool variable_rate = negotiated_rate.num == 0 && negotiated_rate.den == 1;
       bool pacing_required = variable_rate || rate_comparison > 0;
@@ -358,9 +363,10 @@ namespace pipewire {
           }
         }
 
-        // Add fallback for memptr
-        for (const auto &fmt : format_map) {
-          auto format_param = build_format_parameter(&pod_builder, width, height, target_framerate, fmt.pw_format, nullptr, 0);
+        // Memory buffers: only the formats the RAM converters read (packed 8-bit BGR, 4 bytes per pixel). The 10-bit
+        // packed layouts would be read as 8-bit channels.
+        for (const auto format : {SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_BGRx}) {
+          auto format_param = build_format_parameter(&pod_builder, width, height, target_framerate, format, nullptr, 0);
           params[n_params] = format_param;
           n_params++;
         }
@@ -646,8 +652,6 @@ namespace pipewire {
      * @param d PipeWire listener data passed to the callback.
      */
     static void fill_img_dmabuf(egl::img_descriptor_t *img_descriptor, struct spa_buffer *buf, const stream_data_t &d) {
-      img_descriptor->sd.width = d.format.info.raw.size.width;
-      img_descriptor->sd.height = d.format.info.raw.size.height;
       img_descriptor->sd.modifier = d.format.info.raw.modifier;
       img_descriptor->sd.fourcc = d.drm_format;
       for (int i = 0; i < MIN(buf->n_datas, 4); i++) {
@@ -682,6 +686,9 @@ namespace pipewire {
       struct spa_buffer *buf = stream_data.current_buffer->buffer;
       if (buf->datas[0].chunk->size != 0) {
         auto *img_descriptor = static_cast<img_descriptor_t *>(img);
+        // The negotiated size, read under the loop lock with the frame (also for memory frames, see snapshot()).
+        img_descriptor->sd.width = stream_data.format.info.raw.size.width;
+        img_descriptor->sd.height = stream_data.format.info.raw.size.height;
         fill_img_metadata(img_descriptor, buf);
         if (buf->datas[0].type == SPA_DATA_DmaBuf) {
           fill_img_dmabuf(img_descriptor, buf, stream_data);
@@ -959,7 +966,8 @@ namespace pipewire {
         buffer_types |= 1 << SPA_DATA_DmaBuf;
       } else {
         BOOST_LOG(info) << "[pipewire] using memory buffers"sv;
-        buffer_types |= 1 << SPA_DATA_MemPtr;
+        // Both transports are mapped (PW_STREAM_FLAG_MAP_BUFFERS) and read the same way.
+        buffer_types |= (1 << SPA_DATA_MemPtr) | (1 << SPA_DATA_MemFd);
       }
 
       // Ack the buffer type and metadata
@@ -1123,7 +1131,8 @@ namespace pipewire {
       int timeout_ms = 1500;
       int negotiated_w = 0;
       int negotiated_h = 0;
-      while (timeout_ms > 0) {
+      // A stream PipeWire already rejected won't negotiate: leave stream_dead for capture() (the portal's retry).
+      while (timeout_ms > 0 && !shared_state->stream_dead.load()) {
         negotiated_w = shared_state->negotiated_width.load();
         negotiated_h = shared_state->negotiated_height.load();
         if (negotiated_w > 0 && negotiated_h > 0) {
@@ -1169,6 +1178,10 @@ namespace pipewire {
         if (!wait_for_frame(deadline)) {
           return platf::capture_e::timeout;
         }
+        // A dead stream delivers no frames; capture() handles it (instead of spinning here until the deadline).
+        if (shared_state->stream_dead.load()) {
+          return platf::capture_e::timeout;
+        }
 
         if (!pull_free_image_cb(img_out)) {
           return platf::capture_e::interrupted;
@@ -1180,6 +1193,13 @@ namespace pipewire {
 
         // Check if we got valid data (either DMA-BUF fd or memory pointer), then filter duplicates
         if ((img_egl->sd.fds[0] >= 0 || img_egl->data != nullptr) && !is_buffer_redundant(img_egl)) {
+          // A memory frame of another size than capture was set up for (negotiated after init) would be read with the
+          // wrong rows by the converters: reopen with the new size.
+          if (img_egl->data && (img_egl->sd.width != width || img_egl->sd.height != height)) {
+            BOOST_LOG(warning) << "[pipewire] Received "sv << img_egl->sd.width << 'x' << img_egl->sd.height
+                               << " for a capture set up at "sv << width << 'x' << height << "; reopening"sv;
+            return platf::capture_e::reinit;
+          }
           // Update frame metadata
           update_metadata(img_egl, retries);
           return platf::capture_e::ok;
@@ -1475,7 +1495,10 @@ namespace pipewire {
 
         EGLint num_modifiers = 0;
         std::array<EGLuint64KHR, MAX_DMABUF_MODIFIERS> mods = {0};
-        egl::dmabuf_functions().query_modifiers(egl_display, fmt.fourcc, MAX_DMABUF_MODIFIERS, mods.data(), nullptr, &num_modifiers);
+        // Without modifiers the offer would go out as one more memory format.
+        if (!egl::dmabuf_functions().query_modifiers(egl_display, fmt.fourcc, MAX_DMABUF_MODIFIERS, mods.data(), nullptr, &num_modifiers) || num_modifiers == 0) {
+          continue;
+        }
 
         if (num_modifiers > MAX_DMABUF_MODIFIERS) {
           BOOST_LOG(warning) << "[pipewire] Some DMA-BUF modifiers are being ignored"sv;
@@ -1533,9 +1556,8 @@ namespace pipewire {
         }
       }
 
-      if (egl::dmabuf_functions().complete()) {
-        query_dmabuf_formats(egl_display.get());
-      }
+      // make_display() only returns displays whose dma-buf functions are all there.
+      query_dmabuf_formats(egl_display.get());
 
       return 0;
     }
