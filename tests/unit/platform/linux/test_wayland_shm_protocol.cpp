@@ -529,6 +529,18 @@ TEST_F(WaylandShmProtocolTest, AFailedGbmAllocationWithoutShmReinitializes) {
 }
 
 // Bugs caught: 0, False positives: 0
+TEST_F(WaylandShmProtocolTest, AFailedGbmAllocationWithAnUnusableShmOfferReinitializes) {
+  // The same temporary GBM failure as above, but the compositor also advertises a SHM format capture can't convert.
+  // The extra offer must not turn a failure a reopen can recover from into the end of the stream.
+  advertise_dmabuf = true;
+  dmabuf_format = fourcc_code('B', 'A', 'D', '!');
+  shm_format = WL_SHM_FORMAT_RGB565;
+  start();
+  EXPECT_EQ(copies, 0);
+  EXPECT_EQ(capture->status, wl::dmabuf_t::REINIT);
+}
+
+// Bugs caught: 0, False positives: 0
 TEST_F(WaylandShmProtocolTest, ACancelledCopyDoesNotCountAsAWorkingStream) {
   // The first copy is cancelled (e.g. the cursor setting changed) before any frame completed; the replacement request
   // then gets only an unusable offer. The capture never worked, so this is the permanent mismatch.

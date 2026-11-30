@@ -636,13 +636,15 @@ namespace wl {
     bool had_frame {false};  ///< A frame was captured: the stream worked, so later failures are worth a reopen.
 
     /**
-     * @brief Status for a buffer mismatch: FAILED on a capture that never produced a frame (a reopened display would
-     *        be offered the same), REINIT on one that worked (something changed, and a reopen can recover).
+     * @brief Status for a buffer mismatch: FAILED on a capture that never produced a frame and never failed a
+     *        DMA-BUF attempt (a reopened display would be offered the same), REINIT on one that worked or whose
+     *        DMA-BUF attempt failed (something changed or may be temporary, and a reopen can recover; the reinit
+     *        budget bounds repeats).
      *
      * @return FAILED or REINIT.
      */
     status_e mismatch_status() const {
-      return had_frame ? REINIT : FAILED;
+      return (had_frame || gbm_failed) ? REINIT : FAILED;
     }
 
     struct {
