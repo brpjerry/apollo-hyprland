@@ -246,7 +246,7 @@ TEST_F(PulseAudioLiveTest, AutoCaptureReinitialisesWhenTheDefaultChanges) {
   EXPECT_EQ(mic->sample(samples), platf::capture_e::ok);
 }
 
-// Bugs caught: 0, False positives: 0
+// Bugs caught: 0, False positives: 1 (CI runner: the setup move-sink-input to apollo-test-headset did not land within 5 s)
 TEST_F(PulseAudioLiveTest, ConfiguredVirtualSinkReplacesTheNullSinks) {
   ASSERT_TRUE(load_sink("apollo-test-virtual", "Apollo_Test_Virtual"));
   play("apollo-test-c");
