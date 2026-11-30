@@ -898,15 +898,16 @@ namespace input {
 
   std::pair<float, float> scale_client_contact_area(const std::pair<float, float> &val, uint16_t rotation, const std::pair<float, float> &scalar) {
     // If the rotation is unknown, we'll just scale both axes equally by using
-    // a 45-degree angle for our scaling calculations
-    float angle = rotation == LI_ROT_UNKNOWN ? (M_PI / 4) : (rotation * (M_PI / 180));
-
-    // If we have a major but not a minor axis, treat the touch as circular
-    float major = val.first;
-    float minor = val.second != 0.0f ? val.second : val.first;
+    // a 45-degree angle for our scaling calculations. A known rotation is clockwise from vertical; the scaling
+    // works with the angle from the X axis.
+    const float angle = rotation == LI_ROT_UNKNOWN ? (M_PI / 4) : ((90 - static_cast<int>(rotation)) * (M_PI / 180));
 
     // The minor axis is perpendicular to major axis so the angle must be rotated by 90 degrees
-    return {multiply_polar_by_cartesian_scalar(major, angle, scalar), multiply_polar_by_cartesian_scalar(minor, angle + (M_PI / 2), scalar)};
+    const float major = multiply_polar_by_cartesian_scalar(val.first, angle, scalar);
+
+    // If we have a major but not a minor axis, treat the touch as circular: as long as the major axis on the screen
+    const float minor = val.second != 0.0f ? multiply_polar_by_cartesian_scalar(val.second, angle + (M_PI / 2), scalar) : major;
+    return {major, minor};
   }
 
   /**

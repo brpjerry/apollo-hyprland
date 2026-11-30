@@ -104,7 +104,7 @@ Simple-Web-Server, libdisplaydevice, libvirtualhid, the tray and the Wayland pro
 are fetched by [CPM](https://github.com/cpm-cmake/CPM.cmake) at configure time, at the versions pinned in
 `package-lock.cmake`. Set `CPM_SOURCE_CACHE` to a directory to share the downloads between build directories; CPM then reuses a cached
 checkout without checking its patches again, so delete the cache entry if one was reset or its patching interrupted. Apollo's
-changes to moonlight-common-c and Simple-Web-Server are applied from `patches/`. `build.sh` checks out the one
+changes to libvirtualhid, moonlight-common-c and Simple-Web-Server are applied from `patches/`. `build.sh` checks out the one
 remaining submodule, `third-party/lizardbyte-common`.
 
 Without an NVIDIA GPU, leave out `cuda` and pass extra CMake options through `CMAKE_EXTRA_ARGS` (this is what CI does,

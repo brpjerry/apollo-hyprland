@@ -10,6 +10,7 @@
 
   // standard includes
   #include <memory>
+  #include <optional>
   #include <string>
   #include <utility>
   #include <vector>
@@ -168,6 +169,26 @@ TEST(TouchPenTest, PenContactWithUnknownPressureTouches) {
 }
 
 // Bugs caught: 0, False positives: 0
+TEST(TouchPenTest, PenToolChangesWhenTheDeviceHasAnotherTool) {
+  pen_state_t state;
+  pen_event(pen(LI_TOUCH_EVENT_HOVER, LI_TOOL_TYPE_ERASER), state);
+  EXPECT_TRUE(pen_tool_changes(LI_TOOL_TYPE_PEN, state));
+  EXPECT_FALSE(pen_tool_changes(LI_TOOL_TYPE_ERASER, state));
+  // Nothing over the device: the eraser just comes in.
+  EXPECT_FALSE(pen_tool_changes(std::nullopt, state));
+  // An unnamed tool stays the eraser the client asked for, so a swap the device missed is tried again.
+  pen_event(pen(LI_TOUCH_EVENT_MOVE, LI_TOOL_TYPE_UNKNOWN), state);
+  EXPECT_TRUE(pen_tool_changes(LI_TOOL_TYPE_PEN, state));
+  // Leaving is not a swap, but a device that kept the tool still has to let it go.
+  pen_event(pen(LI_TOUCH_EVENT_HOVER_LEAVE, LI_TOOL_TYPE_PEN), state);
+  EXPECT_FALSE(pen_tool_changes(LI_TOOL_TYPE_ERASER, state));
+  EXPECT_TRUE(pen_exit_pending(LI_TOOL_TYPE_ERASER, state));
+  EXPECT_FALSE(pen_exit_pending(std::nullopt, state));
+  pen_event(pen(LI_TOUCH_EVENT_HOVER, LI_TOOL_TYPE_PEN), state);
+  EXPECT_FALSE(pen_exit_pending(LI_TOOL_TYPE_PEN, state));
+}
+
+// Bugs caught: 0, False positives: 0
 TEST(TouchPenTest, ClientDeviceNamesAreUnique) {
   EXPECT_EQ(client_device_suffix(4242, 3), " (client 4242-3)");
   EXPECT_NE(client_device_suffix(4242, 3), client_device_suffix(4242, 31));
@@ -286,6 +307,125 @@ TEST_F(LinuxTouchPenTest, CancelAllLiftsEverything) {
   // And the destructor does the same with contacts still down.
   platf::touch_update(client.get(), port(), touch(LI_TOUCH_EVENT_DOWN, 3));
   client.reset();
+}
+
+// Bugs caught: 0, False positives: 0
+TEST_F(LinuxTouchPenTest, ToolSwapTakesTheOldToolOutBeforeItsButtons) {
+  start(nullptr);
+  platf::pen_update(client.get(), port(), pen(LI_TOUCH_EVENT_HOVER, LI_TOOL_TYPE_PEN, 0.25f, 0.75f));
+  const auto before = context().pen->submit_count();
+
+  // The eraser comes in with the barrel button down: the pen leaves, then the button, then the eraser.
+  platf::pen_update(client.get(), port(), pen(LI_TOUCH_EVENT_HOVER, LI_TOOL_TYPE_ERASER, 0.3f, 0.7f, 0.5f, LI_PEN_BUTTON_PRIMARY));
+  EXPECT_EQ(context().pen->submit_count(), before + 3);
+  EXPECT_EQ(context().pen->last_submitted_tool().tool, lvh::PenToolType::eraser);
+  EXPECT_TRUE(context().pressed_pen_buttons.contains(lvh::PenButton::primary));
+
+  // Staying the eraser: no leave.
+  platf::pen_update(client.get(), port(), pen(LI_TOUCH_EVENT_HOVER, LI_TOOL_TYPE_UNKNOWN, 0.3f, 0.7f, 0.5f, LI_PEN_BUTTON_PRIMARY));
+  EXPECT_EQ(context().pen->submit_count(), before + 4);
+}
+
+// Bugs caught: 0, False positives: 0
+TEST_F(LinuxTouchPenTest, ToolSwapFollowsWhatTheDeviceAccepted) {
+  start(nullptr);
+  auto &runtime = *platf::virtualhid::get_input_context(input).runtime;
+  platf::pen_update(client.get(), port(), pen(LI_TOUCH_EVENT_HOVER, LI_TOOL_TYPE_PEN));
+
+  // The pen's leave fails, so the device keeps the pen in proximity (here: a new device, whose state is a pen).
+  ASSERT_TRUE(context().pen->close().ok());
+  platf::pen_update(client.get(), port(), pen(LI_TOUCH_EVENT_HOVER_LEAVE, LI_TOOL_TYPE_UNKNOWN));
+  auto replaced = runtime.create_pen_tablet();
+  ASSERT_TRUE(replaced);
+  context().pen = std::move(replaced.pen_tablet);
+  auto before = context().pen->submit_count();
+  // The eraser with its button: the pen is taken out first even though the client had left.
+  platf::pen_update(client.get(), port(), pen(LI_TOUCH_EVENT_HOVER, LI_TOOL_TYPE_ERASER, 0.5f, 0.5f, 0.5f, LI_PEN_BUTTON_PRIMARY));
+  EXPECT_EQ(context().pen->submit_count(), before + 3);
+  EXPECT_EQ(context().pen->last_submitted_tool().tool, lvh::PenToolType::eraser);
+
+  // The swap's leave fails: the event is dropped, but the eraser the client named is kept, and the next event
+  // without a tool swaps to it.
+  platf::pen_update(client.get(), port(), pen(LI_TOUCH_EVENT_HOVER, LI_TOOL_TYPE_PEN));
+  ASSERT_EQ(context().pen->last_submitted_tool().tool, lvh::PenToolType::pen);
+  ASSERT_TRUE(context().pen->close().ok());
+  platf::pen_update(client.get(), port(), pen(LI_TOUCH_EVENT_HOVER, LI_TOOL_TYPE_ERASER));
+  replaced = runtime.create_pen_tablet();
+  ASSERT_TRUE(replaced);
+  context().pen = std::move(replaced.pen_tablet);
+  before = context().pen->submit_count();
+  platf::pen_update(client.get(), port(), pen(LI_TOUCH_EVENT_MOVE, LI_TOOL_TYPE_UNKNOWN));
+  EXPECT_EQ(context().pen->submit_count(), before + 2);  // The pen's leave, then the eraser
+  EXPECT_EQ(context().pen->last_submitted_tool().tool, lvh::PenToolType::eraser);
+}
+
+// Bugs caught: 0, False positives: 0
+TEST_F(LinuxTouchPenTest, ButtonOnlyAfterARefusedLeaveTakesTheToolOutFirst) {
+  start(nullptr);
+  auto &runtime = *platf::virtualhid::get_input_context(input).runtime;
+  platf::pen_update(client.get(), port(), pen(LI_TOUCH_EVENT_HOVER, LI_TOOL_TYPE_PEN));
+  // The device refuses the client's leave, so it still has the pen (here: a new device, whose state is a pen).
+  ASSERT_TRUE(context().pen->close().ok());
+  platf::pen_update(client.get(), port(), pen(LI_TOUCH_EVENT_HOVER_LEAVE, LI_TOOL_TYPE_UNKNOWN));
+  auto replaced = runtime.create_pen_tablet();
+  ASSERT_TRUE(replaced);
+  context().pen = std::move(replaced.pen_tablet);
+
+  // A button pressed while the client has nothing in proximity: the leave is retried first, so the press waits for
+  // the next tool instead of reaching the pen and then that tool.
+  const auto before = context().pen->submit_count();
+  platf::pen_update(client.get(), port(), pen(LI_TOUCH_EVENT_BUTTON_ONLY, LI_TOOL_TYPE_UNKNOWN, 0, 0, 0, LI_PEN_BUTTON_PRIMARY));
+  EXPECT_EQ(context().pen->submit_count(), before + 2);
+  EXPECT_EQ(context().pen->last_submitted_tool().transition, lvh::PointerTransition::leave);
+
+  // Once out, button-only events go straight to the device.
+  platf::pen_update(client.get(), port(), pen(LI_TOUCH_EVENT_BUTTON_ONLY, LI_TOOL_TYPE_UNKNOWN, 0, 0, 0, 0));
+  EXPECT_EQ(context().pen->submit_count(), before + 3);
+}
+
+// Bugs caught: 0, False positives: 0
+TEST_F(LinuxTouchPenTest, ButtonOnlyAfterARefusedSwapGoesToTheNewTool) {
+  start(nullptr);
+  auto &runtime = *platf::virtualhid::get_input_context(input).runtime;
+  platf::pen_update(client.get(), port(), pen(LI_TOUCH_EVENT_HOVER, LI_TOOL_TYPE_PEN));
+  // The device refuses the swap to the eraser, so it still has the pen (here: a new device, whose state is a pen).
+  ASSERT_TRUE(context().pen->close().ok());
+  platf::pen_update(client.get(), port(), pen(LI_TOUCH_EVENT_HOVER, LI_TOOL_TYPE_ERASER));
+  auto replaced = runtime.create_pen_tablet();
+  ASSERT_TRUE(replaced);
+  context().pen = std::move(replaced.pen_tablet);
+
+  // A button-only event for the eraser: the pen is taken out first, so the press waits for the eraser.
+  const auto before = context().pen->submit_count();
+  platf::pen_update(client.get(), port(), pen(LI_TOUCH_EVENT_BUTTON_ONLY, LI_TOOL_TYPE_UNKNOWN, 0, 0, 0, LI_PEN_BUTTON_PRIMARY));
+  EXPECT_EQ(context().pen->submit_count(), before + 2);
+  EXPECT_EQ(context().pen->last_submitted_tool().transition, lvh::PointerTransition::leave);
+  EXPECT_TRUE(context().pressed_pen_buttons.contains(lvh::PenButton::primary));
+}
+
+// Bugs caught: 0, False positives: 0
+TEST_F(LinuxTouchPenTest, PenRotationAndContactAreaReachLibvirtualhid) {
+  // Bound by Hyprland, so the positions change units; rotation and contact area must still arrive.
+  start(std::make_shared<fake_compositor_t>());
+  auto rotated = pen(LI_TOUCH_EVENT_HOVER, LI_TOOL_TYPE_PEN);
+  rotated.tilt = 45;
+  rotated.rotation = 390;
+  platf::pen_update(client.get(), port(), rotated);
+  auto tool = context().pen->last_submitted_tool();
+  EXPECT_FLOAT_EQ(tool.rotation, 30.0f);
+  EXPECT_NE(tool.tilt_x, 0.0f);
+  rotated.rotation = LI_ROT_UNKNOWN;
+  platf::pen_update(client.get(), port(), rotated);
+  EXPECT_LT(context().pen->last_submitted_tool().rotation, 0.0f);
+
+  platf::touch_update(client.get(), port(), {LI_TOUCH_EVENT_DOWN, 90, 1, 0.5f, 0.5f, 0.5f, 30.0f, 20.0f});
+  const auto contact = context().touch->last_submitted_contact();
+  EXPECT_FLOAT_EQ(contact.contact_major_axis, 30.0f);
+  EXPECT_FLOAT_EQ(contact.contact_minor_axis, 20.0f);
+  EXPECT_EQ(contact.orientation, 90);
+  // libvirtualhid scales the axes from the viewport's pixels.
+  EXPECT_EQ(contact.viewport.width, 1920);
+  EXPECT_EQ(contact.viewport.height, 1080);
 }
 
 #endif

@@ -5,6 +5,7 @@
 #pragma once
 
 // standard includes
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -85,7 +86,9 @@ namespace platf::virtualhid {
     input_context_t *global = nullptr;  ///< Shared global input context.
     std::unique_ptr<lvh::Touchscreen> touch;  ///< Per-client touchscreen.
     std::unique_ptr<lvh::PenTablet> pen;  ///< Per-client pen tablet.
-    std::set<std::int32_t> active_touches;  ///< Active touchscreen contacts.
+    /// Contacts the touchscreen has down, by id, each with the LI_TOUCH_EVENT_* that should end it if the device failed
+    /// to end it (retried before the id is used again, or by a cancel-all).
+    std::map<std::int32_t, std::optional<std::uint8_t>> active_touches;
     std::set<lvh::PenButton> pressed_pen_buttons;  ///< Active pen tablet buttons.
   };
 
