@@ -2215,16 +2215,16 @@ namespace video {
               refresh_displays(encoder.platform_formats->dev_type, display_names, display_p, proc::proc.display_name);
 
               // Process any pending display switch with the new list of displays
-              const auto previous_generation = applied_display_generation;
               capture_display_switches().poll(switch_display_event).apply(display_p, display_names.size(), applied_display_generation);
-              if (applied_display_generation != previous_generation) {
-                // Another display: its own failures count, not the previous one's.
-                reinit_budget = reinit_budget_t {max_reinits};
-              }
 
               // reset_display() will sleep between retries
               reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
               if (disp) {
+                // Another output (switched to, or picked after the previous one disappeared): its own failures count,
+                // not the previous output's. Reopening the same output keeps its count, whatever was requested.
+                if (display_names[display_p] != proc::proc.display_name) {
+                  reinit_budget = reinit_budget_t {max_reinits};
+                }
                 proc::proc.display_name = display_names[display_p];
                 break;
               }
