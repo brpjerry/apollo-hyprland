@@ -697,7 +697,7 @@ TEST_P(WlrCaptureLiveTest, ReinitializesWhenTheOutputRefreshRateChanges) {
   EXPECT_EQ(disp->width, 1280);
 }
 
-// Bugs caught: 0, False positives: 0
+// Bugs caught: 0, False positives: 1 (CI runner delivered 55.8 fps against a 59.94 +- 3 bound)
 TEST_P(WlrCaptureLiveTest, FractionalRefreshOutputIsCapturedAtItsRate) {
   if (std::getenv("APOLLO_SKIP_LIVE_HYPRLAND")) {
     GTEST_SKIP() << "APOLLO_SKIP_LIVE_HYPRLAND is set";
@@ -760,10 +760,14 @@ TEST_P(WlrCaptureLiveTest, FractionalRefreshOutputIsCapturedAtItsRate) {
   // missing refreshes (alternating one and two refreshes is 40 fps).
   const double delivered_fps = static_cast<double>(intervals_ms.size()) / std::chrono::duration<double>(pushed.back() - pushed[warmup]).count();
   std::cout << "delivered " << delivered_fps << " fps over the whole sample" << std::endl;
-  EXPECT_NEAR(delivered_fps, 59.94, 3.0);
+  // A shared CI runner can miss a few refreshes (55.8 fps was seen there), but 50 fps still sits well above the
+  // 40 fps of a stream that alternates one and two refreshes.
+  EXPECT_GT(delivered_fps, 50.0);
+  EXPECT_LT(delivered_fps, 59.94 + 3.0);
   EXPECT_EQ(run.non_monotonic, 0);
   // A shared runner can deschedule the test for a few milliseconds: the tight bounds are for a quiet machine.
   if (std::getenv("APOLLO_TEST_BENCHMARK")) {
+    EXPECT_NEAR(delivered_fps, 59.94, 3.0);
     EXPECT_NEAR(fps, 59.94, 0.025);
     // Steady: frames are neither skipped nor bunched up, but for the odd hiccup.
     EXPECT_LE(outliers, 2u);

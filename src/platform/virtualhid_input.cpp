@@ -360,17 +360,9 @@ namespace platf::virtualhid {
         return 0;
       }
 
-      auto adjusted = static_cast<int>(rotation);
-      if (adjusted > 90 && adjusted < 270) {
-        adjusted = 180 - adjusted;
-      }
-      if (adjusted > 90) {
-        adjusted -= 360;
-      } else if (adjusted < -90) {
-        adjusted += 360;
-      }
-
-      return adjusted;
+      // An ellipse looks the same turned by half a turn: fold its axis into (-90, 90].
+      const auto axis = static_cast<int>(rotation % 180);
+      return axis > 90 ? axis - 180 : axis;
     }
 
     lvh::PointerViewport pointer_viewport(const touch_port_t &touch_port) {
@@ -516,15 +508,69 @@ namespace platf::virtualhid {
       }
     }
 
+    /**
+     * @brief Submit the event that ends a touch contact.
+     *
+     * @param context Client context whose touchscreen receives it.
+     * @param id Contact id.
+     * @param event_type LI_TOUCH_EVENT_CANCEL, LI_TOUCH_EVENT_HOVER_LEAVE, or anything else for a lift.
+     * @return Whether the device accepted it.
+     */
+    bool submit_touch_end(client_context_t &context, std::int32_t id, std::uint8_t event_type) {
+      lvh::OperationStatus status;
+      switch (event_type) {
+        case LI_TOUCH_EVENT_CANCEL:
+          status = context.touch->cancel_contact(id);
+          break;
+        case LI_TOUCH_EVENT_HOVER_LEAVE:
+          status = context.touch->leave_contact(id);
+          break;
+        default:
+          status = context.touch->release_contact(id);
+          break;
+      }
+      log_failure("end libvirtualhid touch contact"sv, status);
+      return status.ok();
+    }
+
+    /**
+     * @brief End a contact, or remember how to end it when the device fails to.
+     * @details A contact the device could not end is still down there. It is kept, with the end it is owed (a cancel
+     *          wins over a lift, so a cancelled touch never turns into a tap), so a cancel-all or the id's next use
+     *          ends it first instead of continuing it.
+     *
+     * @param context Client context.
+     * @param id Contact id.
+     * @param event_type How the client ended it.
+     */
+    void end_touch(client_context_t &context, std::int32_t id, std::uint8_t event_type) {
+      const auto it = context.active_touches.find(id);
+      if (it == context.active_touches.end()) {
+        submit_touch_end(context, id, event_type);
+        return;
+      }
+      auto &pending = it->second;
+      if (!pending || event_type == LI_TOUCH_EVENT_CANCEL) {
+        pending = event_type;
+      }
+      if (submit_touch_end(context, id, *pending)) {
+        context.active_touches.erase(it);
+      }
+    }
+
     void cancel_all_touches(client_context_t &context) {
       if (!context.touch) {
         return;
       }
 
-      for (const auto id : context.active_touches) {
-        log_failure("cancel libvirtualhid touch contact"sv, context.touch->cancel_contact(id));
+      for (auto it = context.active_touches.begin(); it != context.active_touches.end();) {
+        if (submit_touch_end(context, it->first, LI_TOUCH_EVENT_CANCEL)) {
+          it = context.active_touches.erase(it);
+        } else {
+          it->second = LI_TOUCH_EVENT_CANCEL;
+          ++it;
+        }
       }
-      context.active_touches.clear();
     }
 
   }  // namespace
@@ -986,23 +1032,24 @@ namespace platf::virtualhid {
         cancel_all_touches(context);
         return;
       case LI_TOUCH_EVENT_UP:
-        log_failure("release libvirtualhid touch contact"sv, context.touch->release_contact(static_cast<std::int32_t>(touch.pointerId)));
-        context.active_touches.erase(static_cast<std::int32_t>(touch.pointerId));
-        return;
       case LI_TOUCH_EVENT_CANCEL:
-        log_failure("cancel libvirtualhid touch contact"sv, context.touch->cancel_contact(static_cast<std::int32_t>(touch.pointerId)));
-        context.active_touches.erase(static_cast<std::int32_t>(touch.pointerId));
-        return;
       case LI_TOUCH_EVENT_HOVER_LEAVE:
-        log_failure("leave libvirtualhid touch contact"sv, context.touch->leave_contact(static_cast<std::int32_t>(touch.pointerId)));
-        context.active_touches.erase(static_cast<std::int32_t>(touch.pointerId));
+        end_touch(context, static_cast<std::int32_t>(touch.pointerId), touch.eventType);
         return;
       case LI_TOUCH_EVENT_HOVER:
       case LI_TOUCH_EVENT_DOWN:
       case LI_TOUCH_EVENT_MOVE:
         {
+          const auto id = static_cast<std::int32_t>(touch.pointerId);
+          // A contact the device has not ended yet is ended first, so this is a new touch, not a continuation of it.
+          if (const auto it = context.active_touches.find(id); it != context.active_touches.end() && it->second) {
+            if (!submit_touch_end(context, id, *it->second)) {
+              return;
+            }
+            context.active_touches.erase(it);
+          }
           lvh::TouchContact contact;
-          contact.id = static_cast<std::int32_t>(touch.pointerId);
+          contact.id = id;
           contact.x = std::clamp(touch.x, 0.0F, 1.0F);
           contact.y = std::clamp(touch.y, 0.0F, 1.0F);
           contact.pressure = std::clamp(touch.pressureOrDistance, 0.0F, 1.0F);
@@ -1012,7 +1059,7 @@ namespace platf::virtualhid {
           contact.contact_major_axis = touch.contactAreaMajor;
           contact.contact_minor_axis = touch.contactAreaMinor;
           log_failure("submit libvirtualhid touch contact"sv, context.touch->place_contact(contact));
-          context.active_touches.insert(contact.id);
+          context.active_touches.try_emplace(contact.id);
           return;
         }
       default:
@@ -1096,6 +1143,8 @@ namespace platf::virtualhid {
     state.distance = is_touching ? -1.0F : std::clamp(pen.pressureOrDistance, 0.0F, 1.0F);
     state.tilt_x = tilt_x;
     state.tilt_y = tilt_y;
+    // Barrel rotation, or negative when unknown (Apollo's libvirtualhid patch: ABS_Z on Linux).
+    state.rotation = rotation != LI_ROT_UNKNOWN ? static_cast<float>(rotation) : -1.0F;
     state.transition = transition;
     state.viewport = pointer_viewport(touch_port);
     log_failure("submit libvirtualhid pen state"sv, context.pen->place_tool(state));
