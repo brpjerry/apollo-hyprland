@@ -114,6 +114,7 @@ namespace nvhttp {
   struct client_change_t {
     bool applied = false;  ///< The change is in effect (false also when the client wasn't found).
     bool saved = true;  ///< The state file holds the change (true when nothing needed saving).
+    bool changed = true;  ///< For enabling or disabling: false when the client was already in that state.
     std::string partly;  ///< For a request of several steps with different outcomes (in effect, or saved): each step's.
 
     /**
@@ -128,7 +129,7 @@ namespace nvhttp {
    * @brief Outcome of one request that edits a client's settings and then enables or disables it.
    *
    * Each step saves the whole client state, so when the settings edit stayed in effect, a successful second save
-   * holds it too.
+   * holds it too; and a successful settings save holds an enabled state the second step only repeated.
    *
    * @param settings Outcome of the settings edit.
    * @param enabled Whether the request enabled the client (false: disabled it).
@@ -484,8 +485,8 @@ namespace nvhttp {
    * @param enabled Whether the client should be enabled.
    * Disabling a client stops its streams, and the running app when no stream is left.
    * @return Whether the change is in effect and saved. Enabling that can't be saved is undone; disabling stays in
-   * effect. A client already in that state needs no save (`saved` true) unless its own state is still unsaved;
-   * then the save is retried. A disable still stops the client's streams.
+   * effect. The state is saved even when the client is already in it (`changed` false), so `saved` always says
+   * whether the file holds it now. A disable still stops the client's streams.
    */
   client_change_t set_client_enabled(std::string_view uuid, bool enabled);
   /**

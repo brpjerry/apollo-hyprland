@@ -660,18 +660,58 @@ TEST_F(UnsavableClientStateTest, RetryingPendingUnpairsOnlySavesThem) {
   EXPECT_EQ(clients.at(1).at("uuid"), new_uuid);
 }
 
-// A request that edits the settings and repeats the enabled state: the state needed no save of its own, so a failing
-// second save must not say it will be undone on restart.
+// A toggle always writes the whole state, so repeating a client's state reports whether the file holds it now.
 // Bugs caught: 0, False positives: 0
-TEST_F(UnsavableClientStateTest, RepeatingTheEnabledStateNeedsNoSave) {
+TEST_F(UnsavableClientStateTest, RepeatingTheEnabledStateSavesIt) {
+  // The file has no pairings (here "[1]"; also what a write that failed after truncating can leave), so it doesn't
+  // hold this client: the repeat says so, even with no unsaved change of its own.
   const auto unchanged = nvhttp::set_client_enabled(uuid, true);
-  EXPECT_TRUE(unchanged);
+  EXPECT_TRUE(unchanged.applied);
+  EXPECT_FALSE(unchanged.saved);
+  EXPECT_FALSE(unchanged.changed);
   EXPECT_TRUE(nvhttp::test_support::authorize_client_certificate(credentials.x509));
+  expect_state_file_untouched();
+
+  // Another client's unsaved disable is saved by this client's repeat once the file can be written.
+  ASSERT_FALSE(nvhttp::set_client_enabled(first_uuid, false).saved);
+  {
+    std::ofstream out(state_file);
+    out << "{}";
+  }
+  EXPECT_TRUE(nvhttp::set_client_enabled(uuid, true));
+  nvhttp::test_support::reset_client_state();
+  nvhttp::test_support::reload_client_state();
+  const auto clients = nvhttp::get_all_clients();
+  ASSERT_EQ(clients.size(), 2);
+  EXPECT_EQ(clients.at(0).at("uuid"), first_uuid);
+  EXPECT_EQ(clients.at(0).at("enabled"), false);
+}
+
+// One request removes a permission and repeats the enabled state while the file can't be written: neither is saved.
+// Bugs caught: 0, False positives: 0
+TEST_F(UnsavableClientStateTest, ARepeatedStateDoesNotConfirmAnUnsavedSettingsChange) {
+  const auto removal = nvhttp::update_device_info(uuid, "kept", "", {}, {}, crypto::PERM::list, true, true, false);
+  ASSERT_TRUE(removal.applied);
+  ASSERT_FALSE(removal.saved);
+  const auto result = nvhttp::combine_client_changes(removal, true, nvhttp::set_client_enabled(uuid, true));
+  EXPECT_FALSE(result);
+  EXPECT_TRUE(result.applied);
+  EXPECT_FALSE(result.saved);
+  expect_state_file_untouched();
+}
+
+// The settings write succeeded and the toggle only repeated the state it held: a failing second write undoes nothing.
+// Bugs caught: 0, False positives: 0
+TEST(ClientChangeTest, ASavedSettingsChangeHoldsTheStateARepeatWrote) {
   const nvhttp::client_change_t settings_saved {.applied = true, .saved = true};
-  const auto combined = nvhttp::combine_client_changes(settings_saved, true, unchanged);
+  const nvhttp::client_change_t repeat_unsaved {.applied = true, .saved = false, .changed = false};
+  const auto combined = nvhttp::combine_client_changes(settings_saved, true, repeat_unsaved);
   EXPECT_TRUE(combined);
   EXPECT_TRUE(combined.partly.empty());
-  expect_state_file_untouched();
+
+  // A real change whose write failed is still reported as undone on restart.
+  const nvhttp::client_change_t disable_unsaved {.applied = true, .saved = false};
+  EXPECT_FALSE(nvhttp::combine_client_changes(settings_saved, false, disable_unsaved));
 }
 
 // The disable is in effect but not saved: repeating it must not report it saved, since a restart restores access.
@@ -702,27 +742,6 @@ TEST_F(UnsavableClientStateTest, RepeatingAnUnsavedDisableRetriesItsSave) {
   ASSERT_NE(client, clients.end());
   EXPECT_EQ(client->at("enabled"), false);
   EXPECT_FALSE(nvhttp::test_support::authorize_client_certificate(credentials.x509));
-}
-
-// Another client's unsaved disable says nothing about this client's state, which the file holds.
-// Bugs caught: 0, False positives: 0
-TEST_F(UnsavableClientStateTest, AnotherClientsUnsavedStateDoesNotFailARepeat) {
-  ASSERT_FALSE(nvhttp::set_client_enabled(uuid, false).saved);  // this client's disable is unsaved
-  EXPECT_TRUE(nvhttp::set_client_enabled(first_uuid, true));
-  expect_state_file_untouched();
-
-  // A successful save of anything writes the whole state, the unsaved disable included.
-  {
-    std::ofstream out(state_file);
-    out << "{}";
-  }
-  EXPECT_TRUE(nvhttp::set_client_enabled(first_uuid, false));
-  {
-    std::ofstream out(state_file);
-    out << "[1]";
-  }
-  EXPECT_TRUE(nvhttp::set_client_enabled(uuid, false));
-  expect_state_file_untouched();
 }
 
 // Bugs caught: 0, False positives: 0
