@@ -1855,7 +1855,11 @@ namespace confighttp {
     try {
       nlohmann::json input_tree = nlohmann::json::parse(ss.str());
       nlohmann::json output_tree;
-      std::string uuid = input_tree.value("uuid", "");
+      const std::string uuid = input_tree.value("uuid", "");
+      if (uuid.empty()) {
+        bad_request(response, "A nonempty uuid is required");
+        return;
+      }
 
       std::optional<nvhttp::client_settings_t> settings;
       if (input_tree.contains("name")) {

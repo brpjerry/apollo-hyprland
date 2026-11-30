@@ -767,6 +767,20 @@ TEST_F(UnsavableClientStateTest, AnUndoneGrantBesideARepeatedStateIsNotMade) {
   EXPECT_FALSE(repeat.saved);
 }
 
+// A repeated disable still stops the client's streams and the app, so beside an undone grant it is what is in effect.
+// Bugs caught: 0, False positives: 0
+TEST_F(UnsavableClientStateTest, ARepeatedDisableBesideAnUndoneGrantIsInEffect) {
+  ASSERT_FALSE(nvhttp::set_client_enabled(uuid, false).saved);  // disabled, not saved
+  run_app();
+  const auto change = nvhttp::update_client(uuid, settings_with(crypto::PERM::_all), false);
+  EXPECT_TRUE(change.applied);
+  EXPECT_FALSE(change.saved);
+  EXPECT_EQ(change.partly, "The save failed: disabling the client is in effect but may be undone on restart, and the settings change was not made.");
+  EXPECT_EQ(proc::proc.running(), 0);
+  EXPECT_FALSE(nvhttp::test_support::authorize_client_certificate(credentials.x509));
+  EXPECT_EQ(nvhttp::get_all_clients().at(1).at("perm"), static_cast<std::uint32_t>(crypto::PERM::_default));
+}
+
 // The endpoint only requires the UUID: an update that requests nothing doesn't touch the file.
 // Bugs caught: 0, False positives: 0
 TEST_F(UnsavableClientStateTest, AnUpdateThatRequestsNothingSavesNothing) {

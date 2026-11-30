@@ -2531,6 +2531,9 @@ namespace nvhttp {
   }
 
   client_change_t update_client(const std::string &uuid, const std::optional<client_settings_t> &settings, const std::optional<bool> enabled) {
+    if (uuid.empty()) {
+      return {};  // No client has an empty UUID.
+    }
     if (!settings && !enabled) {
       // Nothing requested: nothing to change or save (the endpoint only requires the UUID).
       return {.applied = true};
@@ -2584,10 +2587,10 @@ namespace nvhttp {
           named_cert.enabled = previous.enabled;
           rebuild_client_cert_chain();
         }
-        // Only a real change of the enabled state counts as kept beside an undone part (that is a disable; a changed
-        // enable is undone): a repeated state changes nothing.
+        // A disable is never undone and always stops the client's streams below, a repeated one too, so it counts as
+        // kept. A changed enable is undone; a repeated enable changes nothing.
         const bool settings_kept = settings && !settings_undone;
-        const bool disable_kept = enabled_changed && !enable_undone;
+        const bool disable_kept = enabled && !*enabled;
         change.applied = (!settings_undone && !enable_undone) || settings_kept || disable_kept;
         if (change.applied && (settings_undone || enable_undone)) {
           change.partly = std::format(

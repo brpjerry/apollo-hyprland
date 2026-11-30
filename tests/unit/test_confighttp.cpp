@@ -2493,6 +2493,21 @@ TEST_F(ConfigHttpTest, AToggleOfAnUnknownClientReportsNoSettingsChange) {
   EXPECT_EQ(body.at("error"), "Paired client not found");
 }
 
+// The UUID is required: an update without one is a malformed request, not an empty update that succeeded.
+// Bugs caught: 0, False positives: 0
+TEST_F(ConfigHttpTest, AClientUpdateNeedsAUuid) {
+  using json = nlohmann::json;
+  for (const json &body : {json::object(), json {{"uuid", ""}}, json {{"uuid", ""}, {"enabled", false}}}) {
+    SCOPED_TRACE(body.dump());
+    const auto response = client->request("POST", "/api/clients/update", body.dump(), authenticated_json_headers());
+    EXPECT_EQ(response->status_code, "400 Bad Request");
+  }
+  // With a UUID, an update that requests nothing succeeds.
+  const auto response = client->request("POST", "/api/clients/update", json {{"uuid", "00000000-0000-4000-8000-000000000000"}}.dump(), authenticated_json_headers());
+  ASSERT_EQ(response->status_code, "200 OK");
+  EXPECT_EQ(json::parse(response->content.string()).at("status"), true);
+}
+
 // Bugs caught: 0, False positives: 0
 TEST_F(ConfigHttpTest, RetryingUnpairsWithNothingPendingSucceeds) {
   const auto response = client->request("POST", "/api/clients/retry-unpairs", "{}", authenticated_json_headers());
