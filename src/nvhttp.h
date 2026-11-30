@@ -114,12 +114,13 @@ namespace nvhttp {
   struct client_change_t {
     bool applied = false;  ///< The change is in effect (false also when the client wasn't found).
     bool saved = true;  ///< The state file holds the change (true when nothing needed saving).
+    std::string partly;  ///< When the save failed and only part of a request stayed in effect: what stayed, what didn't.
 
     /**
-     * @brief Whether the change is in effect and saved.
+     * @brief Whether the whole change is in effect and saved.
      */
     explicit operator bool() const {
-      return applied && saved;
+      return applied && saved && partly.empty();
     }
   };
 
@@ -457,7 +458,8 @@ namespace nvhttp {
    * @examples_end
    *
    * @return Whether the client was found and removed (`applied`; its streams are stopped) and the change saved.
-   * A revocation stays in effect when it can't be saved.
+   * A revocation stays in effect when it can't be saved. Unpairing a client again while its removal is still unsaved
+   * retries the save and reports it (`applied` true).
    */
   client_change_t unpair_client(std::string_view uuid);
 
@@ -466,8 +468,8 @@ namespace nvhttp {
    * @param uuid The UUID of the client.
    * @param enabled Whether the client should be enabled.
    * Disabling a client stops its streams, and the running app when no stream is left.
-   * @return Whether the change is in effect and saved. Enabling that can't be saved is undone; disabling stays in
-   * effect.
+   * @return Whether the change is in effect and saved (update_client() with only `enabled`). Enabling that can't be
+   * saved is undone; disabling stays in effect.
    */
   client_change_t set_client_enabled(std::string_view uuid, bool enabled);
   /**
@@ -480,12 +482,14 @@ namespace nvhttp {
 
   /**
    * @brief Get all paired clients.
+   * @param unpair_pending When given, receives whether a client was unpaired since the last successful save of the
+   * client state (it would be paired again after a restart).
    * @return The list of all paired clients.
    * @examples
    * nlohmann::json clients = nvhttp::get_all_clients();
    * @examples_end
    */
-  nlohmann::json get_all_clients();
+  nlohmann::json get_all_clients(bool *unpair_pending = nullptr);
 
   /**
    * @brief Remove all paired clients.
@@ -495,6 +499,16 @@ namespace nvhttp {
    * @examples_end
    */
   client_change_t erase_all_clients();
+
+  /**
+   * @brief Retry saving the client state while clients unpaired earlier are not saved as removed yet.
+   *
+   * Removes nothing: only the removals already in effect are written. Succeeds at once when another save has
+   * written them since.
+   *
+   * @return Whether the removals are saved now (`applied` is always true).
+   */
+  client_change_t retry_pending_unpairs();
 
   /**
    * @brief      Stops a session.
@@ -529,6 +543,36 @@ namespace nvhttp {
    * @param[in]  newPerm  New permission
    */
   bool find_and_udpate_session_info(const std::string& uuid, const std::string& name, const crypto::PERM newPerm);
+
+  /**
+   * @brief Apollo's per-client settings, as the Web UI edits them.
+   */
+  struct client_settings_t {
+    std::string name;  ///< Display name.
+    std::string display_mode;  ///< Display mode override, or empty.
+    cmd_list_t do_cmds;  ///< Commands run when the client connects.
+    cmd_list_t undo_cmds;  ///< Commands run when the client disconnects.
+    crypto::PERM perm;  ///< Permissions.
+    bool enable_legacy_ordering;  ///< Legacy app ordering for the client.
+    bool allow_client_commands;  ///< Whether the client's own commands may run.
+    bool always_use_virtual_display;  ///< Whether the client always streams a virtual display.
+  };
+
+  /**
+   * @brief Change a client's settings, its enabled state, or both, and save the client state once.
+   *
+   * Every change is made in memory first and then saved with one write. When that write fails, grants are undone
+   * (a settings edit that adds anything, enabling) and revocations stay in effect (a settings edit that only takes
+   * away, disabling), as an admin must be able to cut a client off. The certificate store is rebuilt only when the
+   * enabled state changes. Disabling stops the client's streams, and the running app when no stream is left.
+   *
+   * @param uuid The client's UUID.
+   * @param settings New settings, or no value to keep them.
+   * @param enabled New enabled state, or no value to keep it.
+   * @return Whether the change is in effect and saved. When only part of it stayed in effect, `partly` says which. A
+   * request with neither settings nor an enabled state changes nothing and saves nothing (`applied` and `saved`).
+   */
+  client_change_t update_client(const std::string &uuid, const std::optional<client_settings_t> &settings, std::optional<bool> enabled);
 
   /**
    * @brief      Update device info
@@ -600,6 +644,20 @@ namespace nvhttp {
     void reset_client_state();
 
     /**
+     * @brief How many times the paired-client certificate store was rebuilt.
+     *
+     * @return The count since the process started.
+     */
+    std::size_t cert_chain_rebuilds();
+
+    /**
+     * @brief How many times the paired-client state file was written (or a write was tried).
+     *
+     * @return The count since the process started.
+     */
+    std::size_t state_writes();
+
+    /**
      * @brief Add a paired-client record for authorization tests.
      *
      * @param name Human-readable client name.
@@ -646,6 +704,13 @@ namespace nvhttp {
      * @return Copy of the client's current record, or nullptr when it may no longer connect.
      */
     std::shared_ptr<crypto::named_cert_t> current_client_record(std::string_view cert);
+
+    /**
+     * @brief The mutex the HTTP and HTTPS pairing handlers share for console PIN prompts.
+     *
+     * @return Mutex held while a console PIN prompt reads stdin.
+     */
+    std::mutex &console_pin_mutex();
   }  // namespace test_support
 #endif
 }  // namespace nvhttp

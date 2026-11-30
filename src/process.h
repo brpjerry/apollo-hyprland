@@ -260,6 +260,35 @@ namespace proc {
   find_working_directory(const std::string &cmd, const boost::process::v1::environment &env);
 
   /**
+   * @brief A command ready for platf::run_command(): what to run, and where.
+   */
+  struct launch_t {
+    std::string command;  ///< The command; on Linux with its program resolved to an absolute path.
+    boost::filesystem::path working_dir;  ///< The directory the command starts in.
+  };
+
+  /**
+   * @brief Resolve a configured command and its working directory once, for platf::run_command().
+   *
+   * On Linux the program is looked up a single time: a bare name in the child's PATH (relative entries such as `bin`
+   * against the working directory, or Apollo's own directory when none is configured), a relative path against the
+   * working directory. The command then names that file by its absolute path, so run_command() does not look it up
+   * again from the directory it inferred. Without a configured directory, the program's directory is used. URLs and
+   * commands that cannot be split are left as they are. Elsewhere only the working directory is filled in
+   * (find_working_directory()).
+   *
+   * An elevated command's bare program name is looked up in platf::command::elevated_search_path, never in the app's
+   * PATH, so root does not run a program the app's environment chose.
+   *
+   * @param command The command line, after prepare_command().
+   * @param working_dir The configured working directory, or empty to use the program's.
+   * @param env The child's environment.
+   * @param elevated Whether the command runs as root.
+   * @return The command and the directory to run it in.
+   */
+  launch_t resolve_launch(const std::string &command, const std::string &working_dir, const boost::process::v1::environment &env, bool elevated = false);
+
+  /**
    * @brief Calculate a stable id based on name and image data
    * @return Tuple of id calculated without index (for use if no collision) and one with.
    *
@@ -354,6 +383,17 @@ namespace proc {
    * @return Parsed value or parse status.
    */
   std::optional<proc::proc_t> parse(const std::string &file_name);
+
+  /**
+   * @brief The "elevated" flag of a prep-cmd or state-cmd entry of the app list.
+   *
+   * Accepts a boolean, 1 or 0, and "true"/"false" or "1"/"0" (older Web UIs saved strings; a hand-edited file may
+   * hold any of them). Anything else is not elevated.
+   *
+   * @param command Command entry.
+   * @return Whether the command runs elevated.
+   */
+  bool command_elevated(const nlohmann::json &command);
 
   /**
    * @brief Migrate a v1 app list to v2 (Apollo): legacy string values become booleans and integers, apps get UUIDs.

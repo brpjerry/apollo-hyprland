@@ -25,6 +25,7 @@
   // local includes
   #include <src/config.h>
   #include <src/platform/linux/command.h>
+  #include <src/utility.h>
 
 namespace {
   namespace fs = std::filesystem;
@@ -79,7 +80,7 @@ namespace {
       fs::create_directories(bin);
       log = tmp.path / "log";
       // Each fake records its name and arguments, one per line, then behaves like the real tool would here.
-      const std::string record = "{ echo \"$0\"; for a in \"$@\"; do echo \"[$a]\"; done; } >> '" + log.string() + "'\n";
+      const std::string record = "{ echo \"$0\"; for a in \"$@\"; do echo \"[$a]\"; done; } >> " + platf::command::to_string({log.string()}) + "\n";
       write_script(bin / "xdg-open", record);
       write_script(bin / "pkexec", record + "[ -n \"$FAKE_DENY\" ] && exit 126\nexec \"$@\"\n");
       write_script(bin / "sudo", record + "[ \"$1\" = -n ] && shift\n[ \"$1\" = -- ] && shift\nexec \"$@\"\n");
@@ -97,7 +98,8 @@ namespace {
      * @return Its exit code, or -1 if it did not start.
      */
     int run(bool elevated, const std::string &cmd, boost::filesystem::path working_dir, const std::map<std::string, std::string> &extra_env = {}) {
-      auto env = boost::this_process::environment();
+      // A copy: assigning to this_process::environment() itself would change this process's environment.
+      boost::process::v1::environment env = boost::this_process::environment();
       for (const auto &[name, value] : extra_env) {
         env[name] = value;
       }
@@ -139,16 +141,48 @@ TEST(LinuxCommandTest, Urls) {
 }
 
 // Bugs caught: 0, False positives: 1
-TEST(LinuxCommandTest, PlainCommandsRunUnchanged) {
+TEST(LinuxCommandTest, PlainCommandsRunAsTheirWords) {
   auto p = plan("steam -gamepadui", {});
   ASSERT_TRUE(p);
   EXPECT_FALSE(p->url);
-  EXPECT_TRUE(p->argv.empty());
+  EXPECT_EQ(p->argv, (strings {"steam", "-gamepadui"}));
+  p = plan(R"(sh -c 'date > "$XDG_RUNTIME_DIR/x"')", {});
+  ASSERT_TRUE(p);
+  EXPECT_EQ(p->argv, (strings {"sh", "-c", R"(date > "$XDG_RUNTIME_DIR/x")"}));
 
   EXPECT_FALSE(plan("", {}));
   EXPECT_FALSE(plan("   ", {}));
-  // split_unix() tolerates an unbalanced quote (the rest becomes one word).
-  EXPECT_EQ(plan("echo 'two words", {.elevated = true})->argv.back(), "two words");
+  // As in sh, an unbalanced quote is an error, elevated or not.
+  EXPECT_FALSE(plan("echo 'two words", {}));
+  EXPECT_FALSE(plan("echo 'two words", {.elevated = true}));
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(LinuxCommandTest, SplitFollowsShellQuoting) {
+  using platf::command::split;
+  EXPECT_EQ(split(" a\tb\n c  "), (strings {"a", "b", "c"}));
+  // Single quotes keep everything, including double quotes, backslashes and $.
+  EXPECT_EQ(split(R"(sh -c 'date > "$HOME/x" \n')"), (strings {"sh", "-c", R"(date > "$HOME/x" \n)"}));
+  EXPECT_EQ(split(R"(echo "it's" 'say "hi"')"), (strings {"echo", "it's", R"(say "hi")"}));
+  // In double quotes a backslash only escapes $, `, ", \ and a newline.
+  EXPECT_EQ(split(R"("a \$b \` \" \\ \n")"), (strings {R"(a $b ` " \ \n)"}));
+  EXPECT_EQ(split("\"a\\\nb\""), (strings {"ab"}));
+  // Outside quotes a backslash keeps the next character, and joins lines before a newline.
+  EXPECT_EQ(split(R"(a\ b \'c \"d \\e)"), (strings {"a b", "'c", "\"d", "\\e"}));
+  EXPECT_EQ(split("a\\\nb c"), (strings {"ab", "c"}));
+  EXPECT_EQ(split("a \\\n b"), (strings {"a", "b"}));
+  EXPECT_EQ(split("a\\"), (strings {"a\\"}));
+  // Adjacent parts form one word; empty quotes give an empty word.
+  EXPECT_EQ(split(R"(--name='A B'"C"D '' "")"), (strings {"--name=A BCD", "", ""}));
+  // Nothing is expanded.
+  EXPECT_EQ(split("echo $HOME $(id) `id` ~ * a|b >c"), (strings {"echo", "$HOME", "$(id)", "`id`", "~", "*", "a|b", ">c"}));
+
+  EXPECT_FALSE(split(""));
+  EXPECT_FALSE(split(" \t\n"));
+  EXPECT_FALSE(split("\\\n"));
+  EXPECT_FALSE(split("echo 'a"));
+  EXPECT_FALSE(split(R"(echo "a)"));
+  EXPECT_FALSE(split(R"(echo "a\")"));
 }
 
 // Bugs caught: 0, False positives: 0
@@ -231,10 +265,94 @@ TEST(LinuxCommandTest, RunCommandElevatesInTheWorkingDirectory) {
   EXPECT_EQ(read_file(out), work.string() + "\n");
   EXPECT_TRUE(read_file(tools.log).starts_with((tools.bin / "pkexec").string() + "\n"));
 
-  // Not elevated: no pkexec, and the string goes to Boost.Process unchanged as before (it splits on double quotes
-  // only, so single quotes would not group words there).
+  // Not elevated: no pkexec.
   fs::remove(tools.log);
   EXPECT_EQ(tools.run(false, "/bin/sh -c \"exit 3\"", work.string()), 3);
+  EXPECT_FALSE(fs::exists(tools.log));
+}
+
+// Bugs caught: 0, False positives: 1
+TEST(LinuxCommandTest, RunCommandSplitsPlainCommandsLikeTheShell) {
+  fake_tools_t tools {"pkexec"};
+  auto out = tools.tmp.path / "out";
+
+  // Boost.Process only knew double quotes, so this ran sh -c "'exit" and failed.
+  EXPECT_EQ(tools.run(false, "/bin/sh -c 'exit 4'", "/"), 4);
+  EXPECT_EQ(tools.run(false, R"(/bin/sh -c 'printf "%s|" "$0" "$1" > "$OUT"' 'a b' "c'd")", "/", {{"OUT", out.string()}}), 0);
+  EXPECT_EQ(read_file(out), "a b|c'd|");
+
+  // A program without a directory is found in the child's PATH, not Apollo's (which holds only the fake tools).
+  EXPECT_EQ(tools.run(false, "sh -c 'exit 5'", "/", {{"PATH", "/usr/bin:/bin"}}), 5);
+  EXPECT_EQ(tools.run(false, "sh -c 'exit 5'", "/"), -1);
+  EXPECT_EQ(tools.run(false, "echo 'unbalanced", "/"), -1);
+  EXPECT_FALSE(fs::exists(tools.log));
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(LinuxCommandTest, RelativePathEntriesAreRelativeToTheWorkingDirectory) {
+  // As exec in the child would see them: after it changed to its working directory.
+  fake_tools_t tools {"pkexec"};
+  auto work = tools.tmp.path / "game";
+  fs::create_directories(work / "bin");
+  write_script(work / "bin" / "start-game", "exit 6\n");
+  EXPECT_EQ(tools.run(false, "start-game", work.string(), {{"PATH", "bin"}}), 6);
+  // Only the game's bin directory has it.
+  EXPECT_EQ(tools.run(false, "start-game", tools.tmp.path.string(), {{"PATH", "bin"}}), -1);
+  // A relative working directory is relative to Apollo's; the program is not looked up again from inside it (from
+  // the fixture root, `game/bin/start-game` would be looked for in game/game/bin).
+  const auto original_dir = fs::current_path();
+  const auto restore_dir = util::fail_guard([&]() {
+    fs::current_path(original_dir);
+  });
+  fs::current_path(tools.tmp.path);
+  EXPECT_EQ(tools.run(false, "start-game", "game", {{"PATH", "bin"}}), 6);
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(LinuxCommandTest, TerminalIsFoundInTheChildsEnvironment) {
+  // Apollo's PATH has xdg-terminal-exec; the app's has only foot. The terminal is chosen where it will be launched.
+  fake_tools_t tools {"terminal"};
+  auto child_bin = tools.tmp.path / "child-bin";
+  fs::create_directories(child_bin);
+  const std::string record = "{ echo \"$0\"; for a in \"$@\"; do echo \"[$a]\"; done; } >> " + platf::command::to_string({tools.log.string()}) + "\n";
+  write_script(child_bin / "foot", record + "exec \"$@\"\n");
+  write_script(child_bin / "sudo", record + "[ \"$1\" = -- ] && shift\nexec \"$@\"\n");
+  EXPECT_EQ(tools.run(true, "/bin/sh -c 'exit 0'", "/", {{"PATH", child_bin.string()}, {"TERMINAL", ""}}), 0);
+  auto log = read_file(tools.log);
+  // sudo itself is Apollo's, by its path: the terminal does not look it up in the app's PATH.
+  EXPECT_TRUE(log.starts_with((child_bin / "foot").string() + "\n[" + (tools.bin / "sudo").string() + "]\n[--]\n")) << log;
+
+  // TERMINAL comes from the app's environment too.
+  fs::remove(tools.log);
+  write_script(child_bin / "myterm", record + "shift\nexec \"$@\"\n");
+  EXPECT_EQ(tools.run(true, "/bin/sh -c 'exit 0'", "/", {{"PATH", child_bin.string()}, {"TERMINAL", "myterm"}}), 0);
+  log = read_file(tools.log);
+  EXPECT_TRUE(log.starts_with((child_bin / "myterm").string() + "\n[-e]\n[" + (tools.bin / "sudo").string() + "]\n")) << log;
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(LinuxCommandTest, ElevationNeverUsesTheAppsPath) {
+  // The app's PATH has its own pkexec and lacks Apollo's: the launcher is still Apollo's.
+  fake_tools_t tools {"pkexec"};
+  auto app_bin = tools.tmp.path / "app-bin";
+  fs::create_directories(app_bin);
+  write_script(app_bin / "pkexec", "echo app-pkexec >> " + platf::command::to_string({tools.log.string()}) + "\nexit 9\n");
+  write_script(app_bin / "apollo-app-only-tool", "exit 0\n");
+  EXPECT_EQ(tools.run(true, "/bin/sh -c 'exit 0'", "/", {{"PATH", app_bin.string()}}), 0);
+  EXPECT_TRUE(read_file(tools.log).starts_with((tools.bin / "pkexec").string() + "\n")) << read_file(tools.log);
+
+  // A program only the app's PATH has never reaches the launcher (root would look for it in its own PATH).
+  fs::remove(tools.log);
+  EXPECT_EQ(tools.run(true, "apollo-app-only-tool", "/", {{"PATH", app_bin.string()}}), -1);
+  EXPECT_FALSE(fs::exists(tools.log));
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(LinuxCommandTest, TerminalElevationWithoutSudoDoesNotStartTheTerminal) {
+  // Apollo cannot find sudo: the terminal must not get a bare `sudo` to look up in the app's PATH.
+  fake_tools_t tools {"terminal"};
+  fs::remove(tools.bin / "sudo");
+  EXPECT_EQ(tools.run(true, "/bin/sh -c 'exit 0'", "/"), -1);
   EXPECT_FALSE(fs::exists(tools.log));
 }
 
@@ -255,7 +373,7 @@ TEST(LinuxCommandTest, RunCommandWithSudoAndTerminal) {
     fake_tools_t tools {"terminal"};
     EXPECT_EQ(tools.run(true, "/bin/sh -c 'exit 0'", "/"), 0);
     auto log = read_file(tools.log);
-    EXPECT_TRUE(log.starts_with((tools.bin / "xdg-terminal-exec").string() + "\n[sudo]\n[--]\n")) << log;
+    EXPECT_TRUE(log.starts_with((tools.bin / "xdg-terminal-exec").string() + "\n[" + (tools.bin / "sudo").string() + "]\n[--]\n")) << log;
     EXPECT_NE(log.find((tools.bin / "sudo").string() + "\n[--]\n"), std::string::npos) << log;
   }
   {

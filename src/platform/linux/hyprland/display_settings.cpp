@@ -21,6 +21,7 @@
 #include <cctype>
 #include <charconv>
 #include <cmath>
+#include <exception>
 #include <format>
 #include <fstream>
 #include <sstream>
@@ -139,16 +140,30 @@ namespace hyprland {
     return path_;
   }
 
-  std::map<std::string, nlohmann::json> display_settings_store_t::read_all() const {
+  std::optional<std::map<std::string, nlohmann::json>> display_settings_store_t::read_all() const {
     std::map<std::string, nlohmann::json> result;
     if (path_.empty()) {
       return result;
     }
     std::ifstream in {path_};
     if (!in) {
+      // Not there yet is normal; there but not readable is not.
+      std::error_code ec;
+      if (std::filesystem::exists(path_, ec) || ec) {
+        BOOST_LOG(warning) << "Hyprland virtual display: cannot open settings file "sv << path_.string();
+        return std::nullopt;
+      }
       return result;
     }
-    auto json = nlohmann::json::parse(in, nullptr, false);
+    nlohmann::json json;
+    try {
+      // Parse errors are reported as discarded; a read error (EIO, a directory in the file's place) still throws from
+      // the stream buffer.
+      json = nlohmann::json::parse(in, nullptr, false);
+    } catch (const std::exception &e) {
+      BOOST_LOG(warning) << "Hyprland virtual display: cannot read settings file "sv << path_.string() << ": "sv << e.what();
+      return std::nullopt;
+    }
     if (json.is_discarded() || !json.is_object()) {
       BOOST_LOG(warning) << "Hyprland virtual display: ignoring unreadable settings file "sv << path_.string();
       return result;
@@ -163,17 +178,44 @@ namespace hyprland {
     return result;
   }
 
-  display_settings_t display_settings_store_t::load(const std::string &output) const {
-    auto all = read_all();
-    auto it = all.find(output);
-    return it == all.end() ? display_settings_t {} : settings_from_json(it->second);
+  display_settings_t merge_changes(display_settings_t base, const display_settings_t &before, const display_settings_t &after) {
+    const auto take = [](auto &field, const auto &was, const auto &now) {
+      if (was != now) {
+        field = now;
+      }
+    };
+    take(base.client_name, before.client_name, after.client_name);
+    // One setting: a scale only means something with the scale factor it was learned at.
+    if (before.scale != after.scale || before.scale_percent != after.scale_percent) {
+      base.scale = after.scale;
+      base.scale_percent = after.scale_percent;
+    }
+    take(base.transform, before.transform, after.transform);
+    take(base.bitdepth, before.bitdepth, after.bitdepth);
+    take(base.position, before.position, after.position);
+    take(base.workspace, before.workspace, after.workspace);
+    return base;
+  }
+
+  display_settings_t display_settings_store_t::load(const std::string &output, const display_settings_t &on_read_error) const {
+    const auto all = read_all();
+    if (!all) {
+      return on_read_error;
+    }
+    auto it = all->find(output);
+    return it == all->end() ? display_settings_t {} : settings_from_json(it->second);
   }
 
   bool display_settings_store_t::save(const std::string &output, const display_settings_t &settings) const {
     if (path_.empty()) {
       return false;
     }
-    auto all = read_all();
+    auto entries = read_all();
+    if (!entries) {
+      // Writing now would drop every other output's settings.
+      return false;
+    }
+    auto &all = *entries;
     if (settings.empty()) {
       all.erase(output);
     } else {

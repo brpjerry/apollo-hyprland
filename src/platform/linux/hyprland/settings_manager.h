@@ -86,6 +86,9 @@ namespace hyprland::dd {
   struct layout_t {
     std::vector<output_t> outputs;
     std::vector<workspace_t> workspaces;
+    /// False when the workspace query failed: `workspaces` is then empty but not known to be. Saving or restoring
+    /// the workspaces needs them; listing and naming the outputs does not.
+    bool workspaces_listed = true;
 
     const output_t *find(std::string_view name) const;
     const workspace_t *find_workspace(std::string_view name) const;
@@ -134,7 +137,7 @@ namespace hyprland::dd {
     virtual ~compositor_t() = default;
 
     /**
-     * @return The current layout, or nullopt if the compositor cannot be reached.
+     * @return The current layout, or nullopt if the compositor cannot be reached or does not list its outputs.
      */
     virtual std::optional<layout_t> layout() = 0;
 
@@ -368,14 +371,22 @@ namespace hyprland::dd {
   private:
     bool save_state(const std::optional<state_t> &state);
     /// Issue the rules and HDR changes and wait until the layout reports them.
-    failure_e execute(const plan_t &plan, const layout_t &current, std::string &failure);
+    /// `settled`, if given, receives the layout that showed the plan done.
+    failure_e execute(const plan_t &plan, const layout_t &current, std::string &failure, layout_t *settled = nullptr);
     std::optional<layout_t> wait_for(const plan_t &plan, std::string &failure, failure_e &kind);
-    RevertResult revert(bool log_nothing_to_do);
+    /// revert_steps(), remembering whether it left the layout half restored (revert_incomplete_). `teardown`: the
+    /// end of a stream (revertSettings()), as opposed to undoing a failed apply; it also logs when nothing is saved.
+    RevertResult revert(bool teardown);
+    RevertResult revert_steps(bool log_nothing_to_do);
 
     std::shared_ptr<compositor_t> compositor_;
     std::shared_ptr<display_device::SettingsPersistenceInterface> persistence_;
     options_t options_;
     std::optional<state_t> state_;
+    /// The last revert stopped part way: the layout is partly the stream's, and the next apply must not take it for
+    /// the user's (the target's workspace comes from the saved state then).
+    bool revert_incomplete_ = false;
+    bool revert_reached_ = false;  ///< The current revert_steps() sent Hyprland something that changes the layout.
   };
 
   /**

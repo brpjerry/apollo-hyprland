@@ -77,6 +77,8 @@ namespace {
     std::set<std::string> refuse;  ///< Outputs whose rules are rejected.
     bool refuse_dispatch = false;  ///< Reject focus and workspace dispatches.
     std::map<std::string, std::string> cm_becomes;  ///< Colour presets the output takes as a different one.
+    bool workspaces_unlisted = false;  ///< The workspace query fails; the outputs are still listed.
+    int layouts_until_failure = -1;  ///< layout() calls that still answer before one fails (once); -1: none fails.
 
     std::vector<monitor_rule_t> queued;
     int polls = 0;
@@ -143,12 +145,21 @@ namespace {
       if (!reachable) {
         return std::nullopt;
       }
+      if (layouts_until_failure >= 0 && layouts_until_failure-- == 0) {
+        return std::nullopt;
+      }
       if (!queued.empty() && ++polls > delay_polls) {
         for (const auto &rule : queued) {
           apply(rule);
         }
         queued.clear();
         polls = 0;
+      }
+      if (workspaces_unlisted) {
+        auto partial = current;
+        partial.workspaces.clear();
+        partial.workspaces_listed = false;
+        return partial;
       }
       return current;
     }
@@ -267,6 +278,7 @@ namespace {
     hyprland_fakes::temp_dir_t tmp;
     std::string provider = "lua";  ///< configProvider in j/status: "lua" or "hyprlang".
     std::atomic<bool> workspaces_fail {false};
+    std::string fail_dispatch;  ///< Dispatches starting with this (after `/dispatch `) fail; empty: none.
     hyprland_fakes::fake_request_socket_t socket {make_dir(tmp.path()) / ".socket.sock", [this](const std::string &req) {
                                                     return handle(req);
                                                   }};
@@ -298,7 +310,7 @@ namespace {
                    {"id": 3, "name": "3", "monitor": "DP-3"}])";
       }
       if (req.starts_with("/dispatch ")) {
-        return "ok";
+        return !fail_dispatch.empty() && req.substr(10).starts_with(fail_dispatch) ? "error: no" : "ok";
       }
       return "unknown request";
     }
@@ -566,6 +578,175 @@ TEST(HyprlandSettingsManagerTest, RevertShowsTheActiveWorkspaceAfterMovingOthers
   EXPECT_EQ(ws(*c, "3").monitor, "DP-3");
   // Moving workspace 3 over showed it on DP-3; DP-3 must end up showing workspace 1 again.
   EXPECT_EQ(out(*c, "DP-3").active_workspace, "1");
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(HyprlandSettingsManagerTest, ApplyShowsTheTargetsWorkspaceAgainWithoutAWorkspaceList) {
+  // Disabling DP-3 hands its workspaces to HDMI-A-1, which then shows one of them; from then on the workspace query
+  // fails while monitors are still listed.
+  auto c = desk();
+  c->steal_active = true;
+  c->on_rule = [&](const monitor_rule_t &rule) {
+    if (rule.disabled == true) {
+      c->workspaces_unlisted = true;
+    }
+  };
+  auto p = std::make_shared<memory_persistence_t>();
+  settings_manager_t m {c, p, fast()};
+  ASSERT_EQ(m.applySettings(cfg("HDMI-A-1", Prep::EnsureOnlyDisplay)), ApplyResult::Ok);
+  EXPECT_EQ(out(*c, "HDMI-A-1").active_workspace, "2");
+
+  // If showing it fails, the apply is undone and retried instead of reported done.
+  c->workspaces_unlisted = false;
+  ASSERT_EQ(m.revertSettings(), RevertResult::Ok);
+  c->refuse_dispatch = true;
+  EXPECT_EQ(m.applySettings(cfg("HDMI-A-1", Prep::EnsureOnlyDisplay)), ApplyResult::ApiTemporarilyUnavailable);
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(HyprlandSettingsManagerTest, ApplyAfterAnIncompleteRevertRestoresTheSavedWorkspace) {
+  // The first apply cannot show HDMI-A-1's workspace again and its revert stops at the workspaces (no list): HDMI-A-1
+  // is left showing workspace 3, which DP-3 handed it. The next apply must bring back 2, not keep 3.
+  auto c = desk();
+  c->steal_active = true;
+  c->refuse_dispatch = true;
+  c->on_rule = [&](const monitor_rule_t &rule) {
+    if (rule.disabled == true) {
+      c->workspaces_unlisted = true;
+    }
+  };
+  auto p = std::make_shared<memory_persistence_t>();
+  settings_manager_t m {c, p, fast()};
+  ASSERT_EQ(m.applySettings(cfg("HDMI-A-1", Prep::EnsureOnlyDisplay)), ApplyResult::ApiTemporarilyUnavailable);
+  ASSERT_NE(out(*c, "HDMI-A-1").active_workspace, "2");
+
+  c->on_rule = nullptr;
+  c->refuse_dispatch = false;
+  c->workspaces_unlisted = false;
+  ASSERT_EQ(m.applySettings(cfg("HDMI-A-1", Prep::EnsureOnlyDisplay)), ApplyResult::Ok);
+  EXPECT_EQ(out(*c, "HDMI-A-1").active_workspace, "2");
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(HyprlandSettingsManagerTest, ApplyDecidesOnTheLayoutThatSettledTheRules) {
+  // The layout that satisfied the rules is the last one Hyprland answers for a moment: it shows HDMI-A-1 on a
+  // workspace DP-3 handed it, which is enough to put the right one back.
+  auto c = desk();
+  c->steal_active = true;
+  c->on_rule = [&](const monitor_rule_t &rule) {
+    if (rule.disabled == true) {
+      c->layouts_until_failure = 1;
+    }
+  };
+  auto p = std::make_shared<memory_persistence_t>();
+  settings_manager_t m {c, p, fast()};
+  ASSERT_EQ(m.applySettings(cfg("HDMI-A-1", Prep::EnsureOnlyDisplay)), ApplyResult::Ok);
+  EXPECT_EQ(out(*c, "HDMI-A-1").active_workspace, "2");
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(HyprlandSettingsManagerTest, LostLayoutReplyDoesNotUndoASettledApply) {
+  // The settled layout already shows HDMI-A-1 on its own workspace; Hyprland then stops answering for a moment and
+  // refuses dispatches. Nothing needs sending, so the apply stands.
+  auto c = desk();
+  c->on_rule = [&](const monitor_rule_t &rule) {
+    if (rule.disabled == true) {
+      c->layouts_until_failure = 1;
+      c->refuse_dispatch = true;
+    }
+  };
+  auto p = std::make_shared<memory_persistence_t>();
+  settings_manager_t m {c, p, fast()};
+  EXPECT_EQ(m.applySettings(cfg("HDMI-A-1", Prep::EnsureOnlyDisplay)), ApplyResult::Ok);
+  EXPECT_FALSE(out(*c, "DP-3").enabled);
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(HyprlandSettingsManagerTest, ApplyAfterAnUnreachableRollbackRestoresTheSavedWorkspace) {
+  // DP-3's workspaces went to HDMI-A-1, showing it the wrong one; putting it back fails, and the rollback then finds
+  // Hyprland not answering at all. The next apply must still bring back workspace 2.
+  auto c = desk();
+  c->steal_active = true;
+  c->on_rule = [&](const monitor_rule_t &rule) {
+    if (rule.disabled == true) {
+      c->layouts_until_failure = 1;
+      c->refuse_dispatch = true;
+    }
+  };
+  auto p = std::make_shared<memory_persistence_t>();
+  settings_manager_t m {c, p, fast()};
+  ASSERT_EQ(m.applySettings(cfg("HDMI-A-1", Prep::EnsureOnlyDisplay)), ApplyResult::ApiTemporarilyUnavailable);
+  ASSERT_NE(out(*c, "HDMI-A-1").active_workspace, "2");
+
+  c->on_rule = nullptr;
+  c->refuse_dispatch = false;
+  ASSERT_EQ(m.applySettings(cfg("HDMI-A-1", Prep::EnsureOnlyDisplay)), ApplyResult::Ok);
+  EXPECT_EQ(out(*c, "HDMI-A-1").active_workspace, "2");
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(HyprlandSettingsManagerTest, UnreachableRevertRetryKeepsTheUsersWorkspace) {
+  // After the revert that only missed the unplugged DP-3, a retry finds Hyprland not answering: it changed nothing,
+  // so what HDMI-A-1 shows afterwards is still the user's.
+  auto c = desk();
+  auto p = std::make_shared<memory_persistence_t>();
+  settings_manager_t m {c, p, fast()};
+  ASSERT_EQ(m.applySettings(cfg("HDMI-A-1", Prep::EnsureOnlyDisplay)), ApplyResult::Ok);
+  std::erase_if(c->current.outputs, [](const output_t &o) {
+    return o.name == "DP-3";
+  });
+  ASSERT_EQ(m.revertSettings(), RevertResult::TopologyIsInvalid);
+  c->reachable = false;
+  ASSERT_EQ(m.revertSettings(), RevertResult::ApiTemporarilyUnavailable);
+  c->reachable = true;
+  // Monitors listed but not the workspaces: the retry stops before sending anything, which changes nothing either.
+  c->workspaces_unlisted = true;
+  ASSERT_EQ(m.revertSettings(), RevertResult::ApiTemporarilyUnavailable);
+  c->workspaces_unlisted = false;
+
+  c->show_workspace("HDMI-A-1", "3");
+  ASSERT_EQ(m.applySettings(cfg("HDMI-A-1", Prep::EnsureOnlyDisplay)), ApplyResult::Ok);
+  EXPECT_EQ(out(*c, "HDMI-A-1").active_workspace, "3");
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(HyprlandSettingsManagerTest, WorkspaceChosenAfterARevertWithAnUnpluggedMonitorIsKept) {
+  // Everything reachable was put back; only DP-3, unplugged, could not be. What HDMI-A-1 shows next is the user's.
+  auto c = desk();
+  auto p = std::make_shared<memory_persistence_t>();
+  settings_manager_t m {c, p, fast()};
+  ASSERT_EQ(m.applySettings(cfg("HDMI-A-1", Prep::EnsureOnlyDisplay)), ApplyResult::Ok);
+  std::erase_if(c->current.outputs, [](const output_t &o) {
+    return o.name == "DP-3";
+  });
+  ASSERT_EQ(m.revertSettings(), RevertResult::TopologyIsInvalid);
+
+  c->show_workspace("HDMI-A-1", "3");
+  ASSERT_EQ(m.applySettings(cfg("HDMI-A-1", Prep::EnsureOnlyDisplay)), ApplyResult::Ok);
+  EXPECT_EQ(out(*c, "HDMI-A-1").active_workspace, "3");
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(HyprlandSettingsManagerTest, RevertShowsAnActiveWorkspaceThatDisablingDestroyed) {
+  auto c = desk();
+  auto p = std::make_shared<memory_persistence_t>();
+  settings_manager_t m {c, p, fast()};
+  // Hyprland destroys a disabled monitor's workspaces that have no windows: say workspace 1 was empty.
+  c->on_rule = [&](const monitor_rule_t &rule) {
+    if (rule.output == "DP-3" && rule.disabled == true) {
+      std::erase_if(c->current.workspaces, [](const workspace_t &w) {
+        return w.name == "1";
+      });
+    }
+  };
+  ASSERT_EQ(m.applySettings(cfg("HDMI-A-1", Prep::EnsureOnlyDisplay)), ApplyResult::Ok);
+  ASSERT_EQ(c->current.find_workspace("1"), nullptr);
+
+  ASSERT_EQ(m.revertSettings(), RevertResult::Ok);
+  EXPECT_EQ(out(*c, "DP-3").active_workspace, "1");
+  ASSERT_NE(c->current.find_workspace("1"), nullptr);
+  EXPECT_EQ(ws(*c, "1").monitor, "DP-3");
+  EXPECT_FALSE(p->data);
 }
 
 // Bugs caught: 0, False positives: 0
@@ -984,16 +1165,62 @@ TEST(HyprlandSettingsManagerTest, RevertWaitsForTheExactColourPreset) {
 }
 
 // Bugs caught: 0, False positives: 0
-TEST(HyprlandCompositorTest, LayoutFailsWhenTheWorkspacesCannotBeListed) {
+TEST(HyprlandCompositorTest, LayoutMarksWorkspacesThatCannotBeListed) {
   fake_socket_t hypr;
   auto c = hypr.compositor();
   auto layout = c->layout();
   ASSERT_TRUE(layout);
   EXPECT_EQ(layout->workspaces.size(), 3u);
+  EXPECT_TRUE(layout->workspaces_listed);
 
-  // An empty list would be saved as the original layout, or make revert skip putting the workspaces back.
+  // An empty list must not be taken for the real one; the outputs are still good for listing the displays.
   hypr.workspaces_fail = true;
-  EXPECT_FALSE(c->layout());
+  layout = c->layout();
+  ASSERT_TRUE(layout);
+  EXPECT_EQ(layout->outputs.size(), 2u);
+  EXPECT_TRUE(layout->workspaces.empty());
+  EXPECT_FALSE(layout->workspaces_listed);
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(HyprlandSettingsManagerTest, UnlistedWorkspacesStillNameTheDisplaysButBlockSavingAndRestoring) {
+  auto c = desk();
+  auto p = std::make_shared<memory_persistence_t>();
+  settings_manager_t m {c, p, fast()};
+
+  c->workspaces_unlisted = true;
+  EXPECT_EQ(m.enumAvailableDevices().size(), 2u);
+  EXPECT_EQ(m.getDisplayName("Monitor HDMI-A-1"), "HDMI-A-1");
+  // The first apply saves the workspaces to put back later.
+  EXPECT_EQ(m.applySettings(cfg("HDMI-A-1", Prep::EnsureOnlyDisplay)), ApplyResult::ApiTemporarilyUnavailable);
+  EXPECT_TRUE(c->rules.empty());
+  EXPECT_FALSE(p->data);
+
+  c->workspaces_unlisted = false;
+  ASSERT_EQ(m.applySettings(cfg("HDMI-A-1", Prep::EnsureOnlyDisplay)), ApplyResult::Ok);
+  c->workspaces_unlisted = true;
+  EXPECT_EQ(m.revertSettings(), RevertResult::ApiTemporarilyUnavailable);
+  EXPECT_TRUE(p->data);
+
+  c->workspaces_unlisted = false;
+  ASSERT_EQ(m.revertSettings(), RevertResult::Ok);
+  EXPECT_EQ(ws(*c, "3").monitor, "DP-3");
+  EXPECT_EQ(out(*c, "DP-3").active_workspace, "1");
+  EXPECT_FALSE(p->data);
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(HyprlandCompositorTest, HyprlangShowWorkspaceCreatesAMissingOneOnTheMonitor) {
+  fake_socket_t hypr;
+  hypr.provider = "hyprlang";
+  auto c = hypr.compositor();
+  // moveworkspacetomonitor fails for a workspace that does not exist; `workspace` creates it on the focused monitor.
+  ASSERT_TRUE(c->show_workspace("DP-3", "7"));
+  EXPECT_EQ(hypr.dispatches(), (std::vector<std::string> {
+                                 "/dispatch focusmonitor DP-3",
+                                 "/dispatch workspace 7",
+                                 "/dispatch focusmonitor HDMI-A-1",
+                               }));
 }
 
 // Bugs caught: 0, False positives: 0
@@ -1008,6 +1235,25 @@ TEST(HyprlandCompositorTest, HyprlangShowWorkspaceSelectsItAndKeepsTheFocus) {
                                  "/dispatch workspace 3",
                                  "/dispatch focusmonitor HDMI-A-1",
                                }));
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(HyprlandCompositorTest, HyprlangShowWorkspaceGivesFocusBackWhenShowingFails) {
+  fake_socket_t hypr;
+  hypr.provider = "hyprlang";
+  hypr.fail_dispatch = "workspace ";
+  auto c = hypr.compositor();
+  EXPECT_FALSE(c->show_workspace("DP-3", "7"));
+  EXPECT_EQ(hypr.dispatches(), (std::vector<std::string> {
+                                 "/dispatch focusmonitor DP-3",
+                                 "/dispatch workspace 7",
+                                 "/dispatch focusmonitor HDMI-A-1",
+                               }));
+
+  // Without the workspace list it is not known whether to move the workspace or create it: nothing is sent.
+  hypr.workspaces_fail = true;
+  EXPECT_FALSE(c->show_workspace("DP-3", "3"));
+  EXPECT_EQ(hypr.dispatches().size(), 3u);
 }
 
 // Bugs caught: 0, False positives: 0

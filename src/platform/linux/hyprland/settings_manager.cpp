@@ -353,14 +353,18 @@ namespace hyprland::dd {
       return std::nullopt;
     }
     auto monitors = ipc->request_json("monitors all"sv);
-    auto workspaces = ipc->request_json("workspaces"sv);
-    // Without the workspaces the layout would be saved, or compared on revert, as one that has none.
-    if (!monitors || !monitors->is_array() || !workspaces || !workspaces->is_array()) {
+    if (!monitors || !monitors->is_array()) {
       return std::nullopt;
     }
     layout_t layout;
     layout.outputs = parse_outputs(*monitors);
-    layout.workspaces = parse_workspaces(*workspaces);
+    // Without the workspaces the layout must not be saved, or compared on revert, as one that has none; the outputs
+    // still serve to list and name the displays.
+    if (auto workspaces = ipc->request_json("workspaces"sv); workspaces && workspaces->is_array()) {
+      layout.workspaces = parse_workspaces(*workspaces);
+    } else {
+      layout.workspaces_listed = false;
+    }
     return layout;
   }
 
@@ -412,9 +416,11 @@ namespace hyprland::dd {
     }
     // hyprlang has no dispatcher that shows a workspace on a monitor without focusing it. moveworkspacetomonitor only
     // moves it (nothing at all when it is already there); `workspace` then shows it, focusing its monitor, so focus
-    // goes back to where it was afterwards.
+    // goes back to where it was afterwards. A workspace that does not exist cannot be moved: `workspace` creates it
+    // on the focused monitor, so that monitor is focused first.
+    // Without the workspace list it is not known whether the workspace can be moved or has to be created.
     const auto current = layout();
-    if (!current) {
+    if (!current || !current->workspaces_listed) {
       return false;
     }
     std::string focused;
@@ -425,10 +431,14 @@ namespace hyprland::dd {
     }
     const auto *ipc = ipc_.get();
     const auto selector = workspace_selector(workspace);
-    if (!ipc->dispatch_legacy("moveworkspacetomonitor", selector + " " + monitor) || !ipc->dispatch_legacy("workspace", selector)) {
+    const bool ready = current->find_workspace(workspace) ? ipc->dispatch_legacy("moveworkspacetomonitor", selector + " " + monitor) : ipc->dispatch_legacy("focusmonitor", monitor);
+    if (!ready) {
       return false;
     }
-    return focused.empty() || focused == monitor || ipc->dispatch_legacy("focusmonitor", focused);
+    // Focus goes back even if showing the workspace failed: focusmonitor may have moved it.
+    const bool shown = ipc->dispatch_legacy("workspace", selector);
+    const bool restored = focused.empty() || focused == monitor || ipc->dispatch_legacy("focusmonitor", focused);
+    return shown && restored;
   }
 
   std::optional<bool> hyprland_compositor_t::virtual_hdr(const std::string &name) {
@@ -967,7 +977,7 @@ namespace hyprland::dd {
     }
   }
 
-  failure_e settings_manager_t::execute(const plan_t &plan, const layout_t &current, std::string &failure) {
+  failure_e settings_manager_t::execute(const plan_t &plan, const layout_t &current, std::string &failure, layout_t *settled) {
     plan_t issued;
     for (const auto &rule : rules_for(plan, current, compositor_->merges_rules())) {
       if (!compositor_->set_monitor(rule)) {
@@ -1000,14 +1010,21 @@ namespace hyprland::dd {
       }
     }
     failure_e kind = failure_e::none;
-    return wait_for(plan, failure, kind) ? failure_e::none : kind;
+    auto layout = wait_for(plan, failure, kind);
+    if (!layout) {
+      return kind;
+    }
+    if (settled) {
+      *settled = std::move(*layout);
+    }
+    return failure_e::none;
   }
 
   ApplyResult settings_manager_t::applySettings(const display_device::SingleDisplayConfiguration &config) {
     BOOST_LOG(info) << "Hyprland display device: applying "sv << describe(config);
     const auto current = compositor_->layout();
-    if (!current) {
-      BOOST_LOG(warning) << "Hyprland display device: Hyprland is not reachable"sv;
+    if (!current || !current->workspaces_listed) {
+      BOOST_LOG(warning) << "Hyprland display device: Hyprland is not reachable"sv << (current ? " (no workspace list)"sv : ""sv);
       return ApplyResult::ApiTemporarilyUnavailable;
     }
 
@@ -1054,7 +1071,8 @@ namespace hyprland::dd {
     }
 
     std::string failure;
-    if (const auto failed = execute(plan.plan, *current, failure); failed != failure_e::none) {
+    layout_t after;
+    if (const auto failed = execute(plan.plan, *current, failure, &after); failed != failure_e::none) {
       BOOST_LOG(error) << "Hyprland display device: applying the settings failed: "sv << failure << "; reverting"sv;
       std::ignore = revert(false);
       switch (failed) {
@@ -1075,23 +1093,48 @@ namespace hyprland::dd {
     }
 
     // Disabling monitors moves their workspaces and can move focus. The target keeps the workspace it showed (the
-    // virtual display's own workspace, see vdisplay_t::activate()) and gets focus back.
-    if (auto after = compositor_->layout()) {
-      const auto *target_after = after->find(plan.target);
-      if (target_before && target_after && target_after->enabled && !target_before->active_workspace.empty() &&
-          target_after->active_workspace != target_before->active_workspace && after->find_workspace(target_before->active_workspace)) {
-        compositor_->show_workspace(plan.target, target_before->active_workspace);
-      }
-      if (target_after && target_after->enabled && !target_after->focused && (plan.focus_target || (target_before && target_before->focused))) {
-        compositor_->focus_monitor(plan.target);
-      }
+    // virtual display's own workspace, see vdisplay_t::activate()) and gets focus back. Without a workspace list it
+    // is not known whether that workspace is gone, so it is shown anyway; if that fails the apply is retried rather
+    // than reported done on the wrong workspace.
+    // An apply after one that could not be fully reverted starts from a layout the stream left behind: the
+    // workspace to keep is the one saved before the first apply.
+    std::string wanted_workspace = target_before ? target_before->active_workspace : std::string {};
+    if (const auto *saved = state.find(plan.target); revert_incomplete_ && saved && !saved->active_workspace.empty()) {
+      wanted_workspace = saved->active_workspace;
+    }
+    // Decided on the layout that showed the rules landed, not on another query that may not be answered.
+    const auto *target_after = after.find(plan.target);
+    const bool show_again = target_before && target_after && target_after->enabled && !wanted_workspace.empty() &&
+                            target_after->active_workspace != wanted_workspace &&
+                            (!after.workspaces_listed || after.find_workspace(wanted_workspace));
+    if (show_again && !compositor_->show_workspace(plan.target, wanted_workspace)) {
+      BOOST_LOG(error) << "Hyprland display device: cannot show workspace "sv << wanted_workspace << " on "sv << plan.target << " again; reverting"sv;
+      std::ignore = revert(false);
+      return ApplyResult::ApiTemporarilyUnavailable;
+    }
+    if (target_after && target_after->enabled && !target_after->focused && (plan.focus_target || (target_before && target_before->focused))) {
+      compositor_->focus_monitor(plan.target);
     }
 
+    revert_incomplete_ = false;
     BOOST_LOG(info) << "Hyprland display device: settings applied to "sv << plan.target;
     return ApplyResult::Ok;
   }
 
-  RevertResult settings_manager_t::revert(bool log_nothing_to_do) {
+  RevertResult settings_manager_t::revert(bool teardown) {
+    revert_reached_ = false;
+    const auto result = revert_steps(teardown);
+    // A teardown retry that changed nothing leaves what the monitors show as it was. A failed apply's rollback may
+    // follow an apply that already displaced a workspace, whether or not the rollback got as far as changing anything.
+    if (result == RevertResult::Ok) {
+      revert_incomplete_ = false;
+    } else if (!teardown || revert_reached_) {
+      revert_incomplete_ = state_.has_value();
+    }
+    return result;
+  }
+
+  RevertResult settings_manager_t::revert_steps(bool log_nothing_to_do) {
     if (!state_) {
       if (log_nothing_to_do) {
         BOOST_LOG(debug) << "Hyprland display device: nothing to revert"sv;
@@ -1109,6 +1152,7 @@ namespace hyprland::dd {
     std::map<std::string, touched_t> pending;
     const auto plan = plan_revert(state, *current, pending);
     std::string failure;
+    revert_reached_ = revert_reached_ || !plan.empty();
     if (const auto failed = execute(plan, *current, failure); failed != failure_e::none) {
       BOOST_LOG(error) << "Hyprland display device: reverting failed: "sv << failure;
       return revert_result(failed);
@@ -1134,6 +1178,7 @@ namespace hyprland::dd {
       }
       if (!positions.empty()) {
         // Keep the saved state on failure: the layout is not back yet.
+        revert_reached_ = true;
         if (const auto failed = execute(positions, *after, failure); failed != failure_e::none) {
           BOOST_LOG(error) << "Hyprland display device: cannot restore the monitor positions: "sv << failure;
           return revert_result(failed);
@@ -1142,6 +1187,10 @@ namespace hyprland::dd {
       if (auto again = compositor_->layout()) {
         after = std::move(again);
       }
+    }
+    if (!after->workspaces_listed) {
+      BOOST_LOG(warning) << "Hyprland display device: cannot list the workspaces to put them back; will retry"sv;
+      return RevertResult::ApiTemporarilyUnavailable;
     }
 
     // Workspaces of monitors that were disabled return to them (Hyprland usually does this itself), and each shows
@@ -1162,14 +1211,17 @@ namespace hyprland::dd {
       for (const auto &w : state.workspaces) {
         const auto *ws = after->find_workspace(w.name);
         if (w.monitor == name && w.name != s->active_workspace && ws && ws->monitor != name) {
+          revert_reached_ = true;
           if (!compositor_->show_workspace(name, w.name)) {
             return dispatch_failed(std::format("move workspace {} back to {}", w.name, name));
           }
           moved = true;
         }
       }
-      if (!s->active_workspace.empty() && after->find_workspace(s->active_workspace) &&
-          (moved || now->active_workspace != s->active_workspace || after->find_workspace(s->active_workspace)->monitor != name)) {
+      // Disabling the monitor destroys its active workspace if it was empty; showing it creates it again.
+      const auto *active = after->find_workspace(s->active_workspace);
+      if (!s->active_workspace.empty() && (moved || !active || active->monitor != name || now->active_workspace != s->active_workspace)) {
+        revert_reached_ = true;
         if (!compositor_->show_workspace(name, s->active_workspace)) {
           return dispatch_failed(std::format("show workspace {} on {}", s->active_workspace, name));
         }
@@ -1177,8 +1229,11 @@ namespace hyprland::dd {
     }
     if (state.focus_changed && !state.focused.empty()) {
       const auto *f = after->find(state.focused);
-      if (f && f->enabled && !f->focused && !compositor_->focus_monitor(state.focused)) {
-        return dispatch_failed("focus " + state.focused);
+      if (f && f->enabled && !f->focused) {
+        revert_reached_ = true;
+        if (!compositor_->focus_monitor(state.focused)) {
+          return dispatch_failed("focus " + state.focused);
+        }
       }
     }
 
@@ -1201,7 +1256,13 @@ namespace hyprland::dd {
   }
 
   RevertResult settings_manager_t::revertSettings() {
-    return revert(true);
+    const auto result = revert(true);
+    // Both come after every reachable workspace was put back: only an unplugged monitor, or the state file, is
+    // left. What the remaining monitors show from now on is the user's, not the stream's.
+    if (result == RevertResult::TopologyIsInvalid || result == RevertResult::PersistenceSaveFailed) {
+      revert_incomplete_ = false;
+    }
+    return result;
   }
 
   bool settings_manager_t::resetPersistence() {

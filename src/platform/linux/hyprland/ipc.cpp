@@ -149,6 +149,7 @@ namespace hyprland {
       sockaddr_un addr {};
       if (native.size() >= sizeof(addr.sun_path)) {
         BOOST_LOG(debug) << "Hyprland: socket path too long: "sv << native;
+        errno = ENAMETOOLONG;
         return -1;
       }
       addr.sun_family = AF_UNIX;
@@ -220,11 +221,14 @@ namespace hyprland {
      * @brief Whether an instance directory belongs to a running compositor, answering or not.
      *
      * Hyprland removes `.socket.sock` and `hyprland.lock` when it exits; a crash leaves the socket file but the
-     * PID on line 1 of the lock file is then dead.
+     * PID on line 1 of the lock file is then dead, or reused by another program. Nothing listens on a crashed
+     * instance's socket, so a connection that is refused tells a reused PID apart; a socket that still accepts
+     * connections counts, even if its compositor does not answer requests (or runs under another name).
      */
     bool instance_dir_running(const std::filesystem::path &instance_dir) {
       std::error_code ec;
-      if (!std::filesystem::is_socket(instance_dir / ".socket.sock", ec)) {
+      const auto socket_path = instance_dir / ".socket.sock";
+      if (!std::filesystem::is_socket(socket_path, ec)) {
         return false;
       }
       std::ifstream in {instance_dir / "hyprland.lock"};
@@ -237,7 +241,22 @@ namespace hyprland {
       if (err != std::errc {} || pid <= 0) {
         return false;
       }
-      return ::kill(pid, 0) == 0 || errno == EPERM;
+      if (::kill(pid, 0) != 0 && errno != EPERM) {
+        return false;
+      }
+      const auto lock = (instance_dir / "hyprland.lock").string();
+      errno = 0;
+      const bool connected = fd_t {connect_unix(socket_path, probe_timeout)}.get() >= 0;
+      const int probe_error = connected ? 0 : errno;
+      if (probe_error == ECONNREFUSED || probe_error == ENOENT) {
+        BOOST_LOG(debug) << "Hyprland: "sv << lock << " names live PID "sv << pid << ", but nothing listens on "sv << socket_path.string()
+                         << "; a crashed instance"sv;
+        return false;
+      }
+      BOOST_LOG(warning) << "Hyprland: "sv << lock << " names live PID "sv << pid << ", and connecting to "sv << socket_path.string()
+                         << " was not refused ("sv << (connected ? "connected" : std::strerror(probe_error)) << "): treating it as a running Hyprland. "sv
+                         << "If it crashed, check which program has that PID before removing the instance directory."sv;
+      return true;
     }
 
     bool is_ok(const std::optional<std::string> &reply) {

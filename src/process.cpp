@@ -12,7 +12,9 @@
 #include <array>
 #include <cmath>
 #include <filesystem>
+#include <ranges>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -53,6 +55,9 @@
 
   // _SH constants for _wfsopen()
   #include <share.h>
+#elif !defined(__APPLE__)
+  // How run_command() splits commands into words
+  #include "platform/linux/command.h"
 #endif
 
 namespace proc {
@@ -151,14 +156,18 @@ namespace proc {
    * @return Directory used to launch the command, falling back to PATH lookup when needed.
    */
   boost::filesystem::path find_working_directory(const std::string &cmd, const boost::process::v1::environment &env) {
+#if !defined(_WIN32) && !defined(__APPLE__)
+    // The directory run_command() will use for the program it runs.
+    return resolve_launch(cmd, {}, env).working_dir;
+#else
     // Parse the raw command string into parts to get the actual command portion
     std::vector<std::string> parts;
     try {
-#ifdef _WIN32
+  #ifdef _WIN32
       parts = boost::program_options::split_winmain(cmd);
-#else
+  #else
       parts = boost::program_options::split_unix(cmd);
-#endif
+  #endif
     } catch (boost::escaped_list_error &err) {
       BOOST_LOG(error) << "Boost failed to parse command ["sv << cmd << "] because " << err.what();
       return boost::filesystem::path();
@@ -197,6 +206,86 @@ namespace proc {
 
     // Now that we have a complete path, we can just use parent_path()
     return cmd_path.parent_path();
+#endif
+  }
+
+  launch_t resolve_launch(const std::string &command, const std::string &working_dir, const boost::process::v1::environment &env, bool elevated) {
+    launch_t launch {command, working_dir};
+#if defined(_WIN32) || defined(__APPLE__)
+    (void) elevated;
+    if (working_dir.empty()) {
+      launch.working_dir = find_working_directory(command, env);
+    }
+    return launch;
+#else
+    auto words = platf::command::split(command);
+    if (!words) {
+      BOOST_LOG(error) << "Unable to parse command: "sv << command;
+      return launch;
+    }
+    if (platf::command::is_url(words->front())) {
+      return launch;
+    }
+
+    // Relative names start from the child's working directory, or Apollo's when it takes the program's: an empty
+    // base leaves them relative to Apollo's, made absolute below only when needed.
+    const std::filesystem::path base {working_dir};
+    const std::filesystem::path program {words->front()};
+    std::filesystem::path found;
+    if (program.has_parent_path()) {
+      found = program.is_absolute() ? program : base / program;
+    } else if (elevated) {
+      // Root never runs a program the app's PATH chose: an elevated command is looked up in the system's directories,
+      // as sudo's secure_path and pkexec would.
+      found = platf::command::find_elevated_program(program.string());
+      if (found.empty()) {
+        BOOST_LOG(error) << "Unable to find executable ["sv << program.string() << "] for an elevated command in "sv
+                         << platf::command::elevated_search_path << "; give its full path"sv;
+        return launch;
+      }
+    } else {
+      std::vector<std::string> entries;
+      if (const auto path_var = env.find("PATH"); path_var != env.end()) {
+        entries = path_var->to_vector();
+      } else {
+        for (const auto dir : std::views::split(std::string_view {platf::command::default_search_path}, ':')) {
+          entries.emplace_back(dir.begin(), dir.end());
+        }
+      }
+      std::vector<boost::filesystem::path> dirs;
+      for (const auto &entry : entries) {
+        const std::filesystem::path dir {entry.empty() ? "." : entry};
+        dirs.emplace_back((dir.is_absolute() ? dir : base / dir).string());
+      }
+      // Boost's default search list is not used: it reads this process's environment through a std::locale("") on
+      // POSIX, which throws when an LC_* variable names a locale that is not installed.
+      found = boost::process::v1::search_path(program.string(), dirs).string();
+      if (found.empty()) {
+        BOOST_LOG(error) << "Unable to find executable ["sv << program.string() << "]. Is it in your PATH?"sv;
+        return launch;
+      }
+    }
+    if (found.is_relative()) {
+      std::error_code ec;
+      found = std::filesystem::absolute(found, ec);
+      if (ec) {
+        BOOST_LOG(error) << "Unable to resolve the executable for ["sv << command << "]: "sv << ec.message();
+        return launch;
+      }
+    }
+    // Only cosmetic: after a symlink, `..` is the parent of its target, which removing it lexically would change.
+    if (std::ranges::find(found, "..") == found.end()) {
+      found = found.lexically_normal();
+    }
+    BOOST_LOG(debug) << "Resolved target ["sv << program.string() << "] to path ["sv << found.string() << ']';
+
+    words->front() = found.string();
+    launch.command = platf::command::to_string(*words);
+    if (working_dir.empty()) {
+      launch.working_dir = found.parent_path().string();
+    }
+    return launch;
+#endif
   }
 
   std::string prepare_command(const std::string &command) {
@@ -606,11 +695,10 @@ namespace proc {
       }
 
       const auto command = prepare_command(cmd.do_cmd);
-      boost::filesystem::path working_dir = _app.working_dir.empty() ?
-                                              find_working_directory(command, _env) :
-                                              boost::filesystem::path(_app.working_dir);
+      const auto launch = resolve_launch(command, _app.working_dir, _env, cmd.elevated);
+      boost::filesystem::path working_dir = launch.working_dir;
       BOOST_LOG(info) << "Executing Do Cmd: ["sv << command << "] elevated: " << cmd.elevated;
-      auto child = platf::run_command(cmd.elevated, true, command, working_dir, _env, _pipe.get(), ec, nullptr);
+      auto child = platf::run_command(cmd.elevated, true, launch.command, working_dir, _env, _pipe.get(), ec, nullptr);
 
       if (!wait_for_prep_command(child, command, ec, _app.cmd.empty())) {
         if (!ec && child.valid()) {
@@ -624,11 +712,10 @@ namespace proc {
 
     for (auto &cmd : _app.detached) {
       const auto command = prepare_command(cmd);
-      boost::filesystem::path working_dir = _app.working_dir.empty() ?
-                                              find_working_directory(command, _env) :
-                                              boost::filesystem::path(_app.working_dir);
+      const auto launch = resolve_launch(command, _app.working_dir, _env, _app.elevated);
+      boost::filesystem::path working_dir = launch.working_dir;
       BOOST_LOG(info) << "Spawning ["sv << command << "] in ["sv << working_dir << ']';
-      auto child = platf::run_command(_app.elevated, true, command, working_dir, _env, _pipe.get(), ec, nullptr);
+      auto child = platf::run_command(_app.elevated, true, launch.command, working_dir, _env, _pipe.get(), ec, nullptr);
       if (ec) {
         BOOST_LOG(warning) << "Couldn't spawn ["sv << command << "]: System: "sv << ec.message();
       } else {
@@ -641,11 +728,10 @@ namespace proc {
       placebo = true;
     } else {
       const auto command = prepare_command(_app.cmd);
-      boost::filesystem::path working_dir = _app.working_dir.empty() ?
-                                              find_working_directory(command, _env) :
-                                              boost::filesystem::path(_app.working_dir);
+      const auto launch = resolve_launch(command, _app.working_dir, _env, _app.elevated);
+      boost::filesystem::path working_dir = launch.working_dir;
       BOOST_LOG(info) << "Executing: ["sv << command << "] in ["sv << working_dir << ']';
-      _process = platf::run_command(_app.elevated, true, command, working_dir, _env, _pipe.get(), ec, &_process_group);
+      _process = platf::run_command(_app.elevated, true, launch.command, working_dir, _env, _pipe.get(), ec, &_process_group);
       if (ec) {
         BOOST_LOG(warning) << "Couldn't run ["sv << command << "]: System: "sv << ec.message();
         return -1;
@@ -814,11 +900,10 @@ namespace proc {
             continue;
           }
 
-          boost::filesystem::path working_dir = app_working_dir.empty() ?
-                                                  find_working_directory(cmd.do_cmd, _env) :
-                                                  boost::filesystem::path(app_working_dir);
+          const auto launch = resolve_launch(cmd.do_cmd, app_working_dir, _env, cmd.elevated);
+          boost::filesystem::path working_dir = launch.working_dir;
           BOOST_LOG(info) << "Executing Resume Cmd: ["sv << cmd.do_cmd << "] elevated: " << cmd.elevated;
-          auto child = platf::run_command(cmd.elevated, true, cmd.do_cmd, working_dir, _env, nullptr, ec, nullptr);
+          auto child = platf::run_command(cmd.elevated, true, launch.command, working_dir, _env, nullptr, ec, nullptr);
 
           if (ec) {
             BOOST_LOG(error) << "Couldn't run ["sv << cmd.do_cmd << "]: System: "sv << ec.message();
@@ -869,11 +954,10 @@ namespace proc {
             continue;
           }
 
-          boost::filesystem::path working_dir = app_working_dir.empty() ?
-                                                  find_working_directory(cmd.undo_cmd, _env) :
-                                                  boost::filesystem::path(app_working_dir);
+          const auto launch = resolve_launch(cmd.undo_cmd, app_working_dir, _env, cmd.elevated);
+          boost::filesystem::path working_dir = launch.working_dir;
           BOOST_LOG(info) << "Executing Pause Cmd: ["sv << cmd.undo_cmd << "] elevated: " << cmd.elevated;
-          auto child = platf::run_command(cmd.elevated, true, cmd.undo_cmd, working_dir, _env, nullptr, ec, nullptr);
+          auto child = platf::run_command(cmd.elevated, true, launch.command, working_dir, _env, nullptr, ec, nullptr);
 
           if (ec) {
             BOOST_LOG(error) << "Couldn't run ["sv << cmd.undo_cmd << "]: System: "sv << ec.message();
@@ -921,11 +1005,10 @@ namespace proc {
       }
 
       const auto command = prepare_command(cmd.undo_cmd);
-      boost::filesystem::path working_dir = _app.working_dir.empty() ?
-                                              find_working_directory(command, _env) :
-                                              boost::filesystem::path(_app.working_dir);
+      const auto launch = resolve_launch(command, _app.working_dir, _env, cmd.elevated);
+      boost::filesystem::path working_dir = launch.working_dir;
       BOOST_LOG(info) << "Executing Undo Cmd: ["sv << command << ']';
-      auto child = platf::run_command(cmd.elevated, true, command, working_dir, _env, _pipe.get(), ec, nullptr);
+      auto child = platf::run_command(cmd.elevated, true, launch.command, working_dir, _env, _pipe.get(), ec, nullptr);
 
       if (ec) {
         BOOST_LOG(warning) << "System: "sv << ec.message();
@@ -953,7 +1036,13 @@ namespace proc {
       }
     }
 
+#ifdef _WIN32
     bool used_virtual_display = platf::vdisplay::status() == platf::vdisplay::status_e::ok && _launch_session && _launch_session->virtual_display;
+#else
+    // The session's own record, not the backend's current status: a backend that failed and recovered during the
+    // stream still owns this session's output, so the revert must run now (before remove()), not after the delay.
+    const bool used_virtual_display = _launch_session && _launch_session->virtual_display;
+#endif
 
 #ifndef _WIN32
     // Revert before removing the virtual display: monitors disabled for the stream come back while it still exists,
@@ -964,6 +1053,8 @@ namespace proc {
     }
 #endif
 
+    // On Linux also when the backend is not OK now: remove() reconnects, and if it still fails the backend removes the
+    // output on its next stale cleanup. Without the call it would keep the output for a session that is gone.
     if (used_virtual_display) {
       if (platf::vdisplay::remove(_launch_session->display_guid)) {
         BOOST_LOG(info) << "Virtual Display removed successfully";
@@ -1488,14 +1579,13 @@ namespace proc {
           }
         }
 
-        // For each entry in the "prep-cmd" and "state-cmd" arrays, convert "elevated" if necessary. Older Web UIs saved
-        // it as a string in both, and the reader only takes a boolean.
+        // Store the "elevated" flag of each "prep-cmd" and "state-cmd" entry as a boolean (older Web UIs saved strings),
+        // read the way the app list reader reads it.
         for (const auto *commands : {"prep-cmd", "state-cmd"}) {
           if (app.contains(commands) && app[commands].is_array()) {
             for (auto &prep : app[commands]) {
-              if (prep.is_object() && prep.contains("elevated") && prep["elevated"].is_string()) {
-                std::string s = prep["elevated"].get<std::string>();
-                prep["elevated"] = (s == "true");
+              if (prep.is_object() && prep.contains("elevated")) {
+                prep["elevated"] = command_elevated(prep);
               }
             }
           }
@@ -1526,16 +1616,9 @@ namespace proc {
     }
   }
 
-  /**
-   * @brief The "elevated" flag of a prep-cmd or state-cmd entry.
-   *
-   * The migration turns old string values into booleans, but a hand-edited file at version 2 can still hold one; like
-   * the config parser, accept "true"/"false" and "1"/"0" rather than fail the whole app list. Anything else is not
-   * elevated.
-   *
-   * @param command Command entry.
-   */
-  static bool command_elevated(const nlohmann::json &command) {
+  // The migration turns old string values into booleans, but a hand-edited file at version 2 can still hold one; like
+  // the config parser, accept "true"/"false" and "1"/"0" rather than fail the whole app list.
+  bool command_elevated(const nlohmann::json &command) {
     if (!command.is_object() || !command.contains("elevated")) {
       return false;
     }
@@ -1544,7 +1627,7 @@ namespace proc {
       return value.get<bool>();
     }
     if (value.is_number()) {
-      return value.get<double>() != 0;
+      return value.get<double>() == 1;
     }
     if (value.is_string()) {
       const auto text = value.get<std::string>();
@@ -1934,6 +2017,8 @@ namespace proc {
 
     // Only skip parsing when we have a known-good timestamp and the file hasn't changed
     if (!needs_terminate && last_apps_file_update && !ec && current_time == *last_apps_file_update) {
+      // A session's virtual display that could not be removed at its end still goes once the backend answers.
+      platf::vdisplay::cleanup_stale(true);
       return;
     }
 

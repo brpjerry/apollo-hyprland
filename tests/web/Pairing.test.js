@@ -14,6 +14,7 @@ import Pin from '../../src_assets/common/assets/web/Pin.vue'
 import ClientManager from '../../src_assets/common/assets/web/pairing/ClientManager.vue'
 import OtpPairing from '../../src_assets/common/assets/web/pairing/OtpPairing.vue'
 import { buildClientUpdate, createClientDraft, isValidDisplayMode, normalizeClient, sortClients } from '../../src_assets/common/assets/web/pairing/clients'
+import { getPreferredTheme, loadAutoTheme, setupThemeToggleListener } from '../../src_assets/common/assets/web/theme'
 import { OTP_LIFETIME_MS, buildDeepLink, guessHost, readSavedHost, saveHost } from '../../src_assets/common/assets/web/pairing/otp'
 import { PERM, hasPermission, isSuppressed, permToStr, sanitizePermissions, togglePermission } from '../../src_assets/common/assets/web/pairing/permissions'
 
@@ -191,7 +192,7 @@ describe('client manager', () => {
   // Bugs caught: 0, False positives: 0
   it('shows the server error when a revocation is in effect but could not be saved', async () => {
     const wrapper = await mountManager()
-    const error = 'The change is in effect but could not be saved, and will be undone on restart'
+    const error = 'The change is in effect, but the save failed and it may be undone on restart'
     apiFetch.mockResolvedValueOnce(jsonResponse({ status: false, applied: true, error }))
 
     await wrapper.findAll('.btn-danger')[0].trigger('click')
@@ -199,6 +200,183 @@ describe('client manager', () => {
 
     expect(apiFetch.mock.calls[0][0]).toBe('./api/clients/unpair-all')
     expect(wrapper.text()).toContain(error)
+    wrapper.unmount()
+  })
+
+  // Bugs caught: 0, False positives: 0
+  it('starts the next edit from the permissions a revocation left in force when it could not be saved', async () => {
+    const wrapper = await mountManager()
+    const error = 'The change is in effect, but the save failed and it may be undone on restart'
+    const revoked = jsonResponse({
+      status: true,
+      platform: 'linux',
+      named_certs: [
+        { uuid: 'c1', name: 'Phone', perm: PERM.list, enabled: true, connected: true },
+        { uuid: 'c2', name: 'Tablet', perm: PERM._default, enabled: false, connected: false },
+      ],
+    })
+    apiFetch.mockResolvedValueOnce(jsonResponse({ status: false, applied: true, error }))
+    apiFetch.mockResolvedValue(revoked)
+
+    await wrapper.findAll('.client-row')[0].get('.btn-primary').trigger('click')
+    await wrapper.get('form.client-editor').trigger('submit')
+    await flushPromises()
+
+    expect(apiFetch.mock.calls[1][0]).toBe('./api/clients/list')
+    expect(wrapper.text()).toContain(error)
+    expect(wrapper.find('form.client-editor').exists()).toBe(true)
+    await wrapper.get('form.client-editor').find('.btn-secondary').trigger('click')
+    expect(wrapper.vm.clients[0].perm).toBe(PERM.list)
+    wrapper.unmount()
+  })
+
+  // After an unpair that couldn't be saved, the state file still holds the client. The retry only saves; Unpair All
+  // would revoke the clients that were kept.
+  // Bugs caught: 0, False positives: 0
+  it('offers a retry that only saves an unsaved unpair, never Unpair All', async () => {
+    const wrapper = await mountManager()
+    const remaining = jsonResponse({
+      status: true,
+      platform: 'linux',
+      named_certs: [{ uuid: 'c1', name: 'Phone', perm: PERM._all, enabled: true, connected: false }],
+    })
+    apiFetch.mockResolvedValueOnce(jsonResponse({ status: false, applied: true, error: 'not saved' }))
+    apiFetch.mockResolvedValue(remaining)
+
+    await wrapper.findAll('.client-row')[1].get('.btn-danger').trigger('click')
+    await flushPromises()
+    expect(apiFetch.mock.calls[0][0]).toBe('./api/clients/unpair')
+    expect(wrapper.find('#retry-unpairs').exists()).toBe(true)
+
+    apiFetch.mockClear()
+    apiFetch.mockResolvedValueOnce(jsonResponse({ status: true }))
+    apiFetch.mockResolvedValue(remaining)
+    await wrapper.get('#retry-unpairs').trigger('click')
+    await flushPromises()
+    const posts = apiFetch.mock.calls.filter(([, options]) => options?.method === 'POST').map(([url]) => url)
+    expect(posts).toEqual(['./api/clients/retry-unpairs'])
+    expect(wrapper.find('#retry-unpairs').exists()).toBe(false)
+    expect(wrapper.findAll('.client-row')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  // A list request started before the save (the disconnect timer's, say) answers with the old permissions.
+  // Bugs caught: 0, False positives: 0
+  it('ignores a client list that a confirmed edit has overtaken', async () => {
+    const wrapper = await mountManager()
+    let answerStale
+    apiFetch.mockImplementationOnce(() => new Promise(resolve => { answerStale = resolve }))
+    const stale = wrapper.vm.refreshClients()
+
+    apiFetch.mockResolvedValueOnce(jsonResponse({ status: false, applied: true, error: 'not saved' }))
+    apiFetch.mockRejectedValueOnce(new Error('offline'))
+    await wrapper.findAll('.client-row')[0].get('.btn-primary').trigger('click')
+    await wrapper.get('#perm-input_kbd-c1').trigger('click')
+    await wrapper.get('form.client-editor').trigger('submit')
+    await flushPromises()
+
+    answerStale(listResponse)
+    await stale
+    await flushPromises()
+    expect(wrapper.vm.clients.find(client => client.uuid === 'c1').perm & PERM.input_kbd).toBe(0)
+    wrapper.unmount()
+  })
+
+  // When the list can't be reloaded, the next edit still starts from what the server took away.
+  // Bugs caught: 0, False positives: 0
+  it('keeps a revocation that took effect in the next edit when the list cannot be reloaded', async () => {
+    const wrapper = await mountManager()
+    apiFetch.mockResolvedValueOnce(jsonResponse({ status: false, applied: true, error: 'not saved' }))
+    apiFetch.mockRejectedValueOnce(new Error('offline'))
+
+    await wrapper.findAll('.client-row')[0].get('.btn-primary').trigger('click')
+    await wrapper.get('#perm-input_kbd-c1').trigger('click')
+    await wrapper.get('form.client-editor').trigger('submit')
+    await flushPromises()
+    await wrapper.get('form.client-editor').find('.btn-secondary').trigger('click')
+
+    apiFetch.mockResolvedValueOnce(jsonResponse({ status: true }))
+    await wrapper.findAll('.client-row')[0].get('.btn-primary').trigger('click')
+    await wrapper.get('#client-name-c1').setValue('Renamed phone')
+    await wrapper.get('form.client-editor').trigger('submit')
+    await flushPromises()
+
+    const next = JSON.parse(apiFetch.mock.calls.at(-2)[1].body)
+    expect(apiFetch.mock.calls.at(-2)[0]).toBe('./api/clients/update')
+    expect(next.name).toBe('Renamed phone')
+    expect(next.perm & PERM.input_kbd).toBe(0)
+    wrapper.unmount()
+  })
+
+  // A page opened (or reloaded) after an unpair whose save failed learns of it from the client list.
+  // An older unpair's success must not clear the pending flag a newer, unsaved one set: one removal at a time.
+  // Bugs caught: 0, False positives: 0
+  it('takes one unpair at a time', async () => {
+    const wrapper = await mountManager()
+    let answerFirst
+    apiFetch.mockImplementationOnce(() => new Promise(resolve => { answerFirst = resolve }))
+    const rows = wrapper.findAll('.client-row')
+    await rows[0].get('.btn-danger').trigger('click')
+    await flushPromises()
+    expect(rows[1].get('.btn-danger').element.disabled).toBe(true)
+    await wrapper.vm.unpairSingle({ uuid: 'c2' })
+    expect(apiFetch.mock.calls.filter(([url]) => url === './api/clients/unpair')).toHaveLength(1)
+
+    answerFirst(jsonResponse({ status: true }))
+    await flushPromises()
+    expect(wrapper.findAll('.client-row')[1].get('.btn-danger').element.disabled).toBe(false)
+    wrapper.unmount()
+  })
+
+  // Bugs caught: 0, False positives: 0
+  it('clears the Unpair All error when its save is retried', async () => {
+    const wrapper = await mountManager()
+    apiFetch.mockResolvedValueOnce(jsonResponse({ status: false, applied: true, error: 'not saved' }))
+    apiFetch.mockResolvedValue(jsonResponse({ status: true, platform: 'linux', named_certs: [], unpair_pending: true }))
+    await wrapper.findAll('.btn-danger')[0].trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('pin.unpair_all_error')
+
+    apiFetch.mockResolvedValueOnce(jsonResponse({ status: true }))
+    apiFetch.mockResolvedValue(jsonResponse({ status: true, platform: 'linux', named_certs: [], unpair_pending: false }))
+    await wrapper.get('#retry-unpairs').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('pin.unpair_all_error')
+    expect(wrapper.find('#retry-unpairs').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  // Bugs caught: 0, False positives: 0
+  it('offers the save retry when the server says an unpair is unsaved', async () => {
+    apiFetch.mockResolvedValue(jsonResponse({ status: true, platform: 'linux', named_certs: [], unpair_pending: true }))
+    const wrapper = mount(ClientManager, { global: globalOptions })
+    await flushPromises()
+    expect(wrapper.find('#retry-unpairs').exists()).toBe(true)
+    // Unpair All revokes everyone; with nobody listed it has nothing to do.
+    expect(wrapper.get('.btn-danger').element.disabled).toBe(true)
+
+    apiFetch.mockResolvedValue(jsonResponse({ status: true, platform: 'linux', named_certs: [], unpair_pending: false }))
+    await wrapper.vm.refreshClients()
+    await flushPromises()
+    expect(wrapper.find('#retry-unpairs').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  // A proxy's page, or a connection that drops before the answer: the action still reports a failure.
+  // Bugs caught: 0, False positives: 0
+  it('reports a toggle or unpair whose answer cannot be read', async () => {
+    const wrapper = await mountManager()
+    apiFetch.mockResolvedValueOnce({ status: 502, ok: false, json: async () => { throw new SyntaxError('Unexpected token <') } })
+    await wrapper.get('#toggle-c2').trigger('change')
+    await flushPromises()
+    expect(wrapper.get('.alert-danger').text()).toBe('pin.client_change_failed')
+
+    wrapper.vm.showUnpairMessage = true
+    apiFetch.mockRejectedValueOnce(new Error('offline'))
+    await wrapper.findAll('.client-row')[1].get('.btn-danger').trigger('click')
+    await flushPromises()
+    expect(wrapper.vm.showUnpairMessage).toBe(false)
+    expect(wrapper.get('.alert-danger').text()).toBe('pin.client_change_failed')
     wrapper.unmount()
   })
 
@@ -295,6 +473,45 @@ describe('client manager', () => {
     await flushPromises()
     expect(wrapper.get('#client-name-c1').element.value).toBe('Renamed phone')
     expect(wrapper.findAll('.client-row')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  // Another admin unpaired the client: the switch must say that the toggle did nothing.
+  // Bugs caught: 0, False positives: 0
+  it('says why a toggle failed, and that it failed when the server gives no reason', async () => {
+    const wrapper = await mountManager()
+    apiFetch.mockResolvedValueOnce(jsonResponse({ status: false, error: 'Paired client not found' }))
+    await wrapper.get('#toggle-c2').trigger('change')
+    await flushPromises()
+    expect(wrapper.get('.alert-danger').text()).toBe('Paired client not found')
+
+    apiFetch.mockResolvedValueOnce(jsonResponse({ status: false }))
+    await wrapper.get('#toggle-c2').trigger('change')
+    await flushPromises()
+    expect(wrapper.get('.alert-danger').text()).toBe('pin.client_change_failed')
+    wrapper.unmount()
+  })
+
+  // The unpair's list request succeeds but a later one (the disconnect timer's) fails: the list shown is the old one.
+  // Bugs caught: 0, False positives: 0
+  it('warns that the list may be stale when its latest refresh failed', async () => {
+    const wrapper = await mountManager()
+    let answerFirst
+    apiFetch.mockImplementationOnce(() => new Promise(resolve => { answerFirst = resolve }))
+    const first = wrapper.vm.refreshClients()
+    apiFetch.mockRejectedValueOnce(new Error('offline'))
+    await wrapper.vm.refreshClients()
+    answerFirst(jsonResponse({ status: true, platform: 'linux', named_certs: [] }))
+    await first
+    await flushPromises()
+
+    expect(wrapper.findAll('.client-row')).toHaveLength(2)
+    expect(wrapper.find('.alert-warning').text()).toBe('pin.client_list_refresh_failed')
+
+    // The next successful refresh clears the warning.
+    await wrapper.vm.refreshClients()
+    await flushPromises()
+    expect(wrapper.find('.alert-warning').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -396,7 +613,7 @@ describe('OTP pairing', () => {
   // Bugs caught: 0, False positives: 0
   it('remembers a host entered by hand for the session', () => {
     expect(readSavedHost(sessionStorage)).toBeNull()
-    saveHost(sessionStorage, { hostAddr: '10.0.0.2', hostPort: '50000' })
+    saveHost({ hostAddr: '10.0.0.2', hostPort: '50000' }, sessionStorage)
     expect(readSavedHost(sessionStorage)).toEqual({ hostAddr: '10.0.0.2', hostPort: '50000' })
   })
 
@@ -489,6 +706,44 @@ describe('OTP pairing', () => {
     wrapper.unmount()
   })
 
+  // Pairing only needs the address on this page; a browser that denies storage must not stop it.
+  // Bugs caught: 0, False positives: 0
+  it('pairs without session storage', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('location', { hostname: 'localhost', port: '47990', hash: '' })
+    vi.stubGlobal('QRCode', vi.fn())
+    const storage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage')
+    Object.defineProperty(globalThis, 'sessionStorage', {
+      configurable: true,
+      get() {
+        throw new DOMException('denied', 'SecurityError')
+      },
+    })
+    try {
+      apiFetch.mockResolvedValueOnce(jsonResponse({ status: true, otp: '4321', ip: '', name: 'My PC' }))
+      const wrapper = mount(OtpPairing, { global: globalOptions })
+      await wrapper.get('#otp-passphrase').setValue('abcd')
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(wrapper.find('#otp-host').exists()).toBe(true)
+
+      await wrapper.get('#otp-host').setValue('10.0.0.9')
+      await wrapper.vm.saveHost()
+      await flushPromises()
+      expect(wrapper.find('#otp-host').exists()).toBe(false)
+      expect(QRCode).toHaveBeenLastCalledWith(expect.anything(), expect.stringContaining('art://10.0.0.9:47989'))
+
+      vi.runOnlyPendingTimers()
+      await flushPromises()
+      expect(wrapper.vm.expired).toBe(true)
+      wrapper.unmount()
+    } finally {
+      Object.defineProperty(globalThis, 'sessionStorage', storage)
+    }
+    expect(readSavedHost({ getItem: () => { throw new Error('denied') } })).toBeNull()
+    expect(saveHost({ hostAddr: 'h', hostPort: 1 }, { setItem: () => { throw new Error('quota') } })).toBe(false)
+  })
+
   // Bugs caught: 0, False positives: 0
   it('shows the server error when the passphrase is rejected', async () => {
     apiFetch.mockResolvedValueOnce(jsonResponse({ status: false, error: 'Passphrase too short!' }, 400))
@@ -550,5 +805,55 @@ describe('pairing page', () => {
     await flushPromises()
     expect(wrapper.get('.otp-display').text()).toBe('pin.otp_expired')
     wrapper.unmount()
+  })
+})
+
+describe('theme without browser storage', () => {
+  // The pairing page loads its theme before it mounts: a browser that denies storage must still show it.
+  // Bugs caught: 0, False positives: 0
+  it('falls back to the system theme when both storages throw', () => {
+    const local = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+    const session = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage')
+    const denied = {
+      configurable: true,
+      get() {
+        throw new DOMException('denied', 'SecurityError')
+      },
+    }
+    vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: true, addEventListener: vi.fn() })))
+    Object.defineProperty(globalThis, 'localStorage', denied)
+    Object.defineProperty(globalThis, 'sessionStorage', denied)
+    try {
+      expect(() => loadAutoTheme()).not.toThrow()
+      expect(document.documentElement.dataset.theme).toBe('dark')
+    } finally {
+      Object.defineProperty(globalThis, 'localStorage', local)
+      Object.defineProperty(globalThis, 'sessionStorage', session)
+    }
+  })
+
+  // The system theme changing, or the next route's theme menu, reads the choice again.
+  // Bugs caught: 0, False positives: 0
+  it('keeps a theme chosen while storage refuses writes for this tab', () => {
+    vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: false, addEventListener: vi.fn() })))
+    document.body.innerHTML = '<button data-bs-theme-value="dracula"></button><button data-bs-theme-value="light"></button>'
+    setupThemeToggleListener()
+    const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('quota', 'QuotaExceededError')
+    })
+    try {
+      document.querySelector('[data-bs-theme-value="dracula"]').click()
+      expect(getPreferredTheme()).toBe('dracula')
+    } finally {
+      setItem.mockRestore()
+    }
+    // Once storage works again, it holds the choice, and the tab reads it from there again (a change from another tab
+    // shows), not from its own copy.
+    document.querySelector('[data-bs-theme-value="light"]').click()
+    expect(localStorage.getItem('theme')).toBe('light')
+    localStorage.setItem('theme', 'nord')
+    expect(getPreferredTheme()).toBe('nord')
+    localStorage.removeItem('theme')
+    document.body.innerHTML = ''
   })
 })

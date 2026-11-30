@@ -32,11 +32,14 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <format>
 #include <fstream>
 
 // platform includes
+#include <fcntl.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 // local includes
@@ -90,12 +93,58 @@ namespace hyprland {
       return std::format("{}x{}@{:.3f} at {},{} scale {}", m.width, m.height, m.refresh_hz, m.x, m.y, m.scale);
     }
 
-    bool process_alive(int pid) {
-      if (pid <= 0) {
-        return false;
+    /**
+     * @brief The start time of a process (clock ticks after boot), or nullopt if it cannot be read.
+     */
+    std::optional<std::uint64_t> process_start_time(int pid) {
+      auto stat = read_proc_stat(pid);
+      if (!stat || stat->start_time == 0) {
+        return std::nullopt;
       }
-      return ::kill(pid, 0) == 0 || errno == EPERM;
+      return stat->start_time;
     }
+
+    /**
+     * @brief An exclusive flock() on a file, released on destruction. An empty path holds nothing and counts as
+     *        acquired (no state directory: nothing to coordinate).
+     */
+    class file_lock_t {
+    public:
+      explicit file_lock_t(const std::filesystem::path &path):
+          fd_ {path.empty() ? -1 : ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600)},
+          acquired_ {path.empty()} {
+        if (fd_ >= 0) {
+          int rc;
+          do {
+            rc = ::flock(fd_, LOCK_EX);
+          } while (rc != 0 && errno == EINTR);
+          acquired_ = rc == 0;
+        }
+        if (!acquired_) {
+          BOOST_LOG(error) << "Hyprland virtual display: cannot lock "sv << path.string() << ": "sv << std::strerror(errno);
+        }
+      }
+
+      /**
+       * @brief Whether the lock is held (or none was needed).
+       */
+      bool acquired() const {
+        return acquired_;
+      }
+
+      ~file_lock_t() {
+        if (fd_ >= 0) {
+          ::close(fd_);
+        }
+      }
+
+      file_lock_t(const file_lock_t &) = delete;
+      file_lock_t &operator=(const file_lock_t &) = delete;
+
+    private:
+      int fd_;
+      bool acquired_;
+    };
   }  // namespace
 
   std::string vdisplay_output_name(const uuid_util::uuid_t &identity) {
@@ -245,12 +294,34 @@ namespace hyprland {
     return status_;
   }
 
-  void vdisplay_t::cleanup_stale() {
+  void vdisplay_t::request_pending_cleanup() {
+    {
+      std::lock_guard lock {events_mutex_};
+      if (cleanup_requested_) {
+        return;
+      }
+      cleanup_requested_ = true;
+    }
+    events_cv_.notify_all();
+  }
+
+  void vdisplay_t::cleanup_stale(bool only_if_pending) {
     std::lock_guard lock {mutex_};
+    // Owner files whose release could not take the state lock: they would reserve their names until exit.
+    for (const auto &name : std::exchange(pending_owner_releases_, {})) {
+      if (!owned_.contains(name)) {
+        release_owner_file(name);
+      }
+    }
+    if (only_if_pending && std::ranges::none_of(owned_, [](const auto &entry) {
+          return entry.second.ended;
+        })) {
+      return;
+    }
     if (!ensure_connected_locked()) {
       return;
     }
-    cleanup_stale_locked();
+    cleanup_stale_locked(only_if_pending);
   }
 
   std::string vdisplay_t::create(const uuid_util::uuid_t &identity, const std::string &client_name, const mode_t &mode) {
@@ -265,10 +336,17 @@ namespace hyprland {
     // A fresh session state for the entry: remembered settings, this session's scale factor, not isolated yet.
     const auto start_session = [&](owned_t &entry) {
       entry.identity = identity;
-      entry.settings = store_.load(name);
+      // Settings the file could not take yet are newer than the file; otherwise the file has the latest (it may have
+      // been edited between sessions).
+      // A file that cannot be read keeps what is known.
+      if (!entry.settings_dirty) {
+        entry.settings = store_.load(name, entry.settings);
+        entry.file_settings = entry.settings;
+      }
       entry.settings.client_name = client_name;
       entry.scale_percent = mode.scale_percent > 0 ? mode.scale_percent : 100;
       entry.isolated = false;
+      entry.ended = false;
       entry.baseline.reset();
       if (!entry.settings.empty()) {
         BOOST_LOG(info) << "Hyprland virtual display: remembered settings for "sv << name << ": "sv << settings_to_json(entry.settings).dump();
@@ -280,44 +358,47 @@ namespace hyprland {
       BOOST_LOG(error) << "Hyprland virtual display: cannot list monitors"sv;
       return {};
     }
-    const bool exists = std::ranges::any_of(*monitors, [&](const auto &m) {
-      return m.name == name;
-    });
+    const auto monitor = std::ranges::find(*monitors, name, &monitor_info_t::name);
+    const bool exists = monitor != monitors->end();
 
-    if (exists) {
-      if (auto it = owned_.find(name); it != owned_.end()) {
-        // Created by this process and still there (e.g. a second launch for the same identity): reuse it.
-        BOOST_LOG(info) << "Hyprland virtual display: reusing "sv << name << " for "sv << client_name;
-        start_session(it->second);
-        const auto rule = rule_for_locked(name, it->second, mode, std::nullopt);
-        if (!apply_rule_locked(it->second, rule, mode)) {
-          BOOST_LOG(error) << "Hyprland virtual display: "sv << name << " did not take mode "sv << *rule.mode;
-          return {};
-        }
-        return name;
+    if (auto it = owned_.find(name); exists && it != owned_.end()) {
+      // Created by this process and still there (e.g. a second launch for the same identity): reuse it.
+      BOOST_LOG(info) << "Hyprland virtual display: reusing "sv << name << " for "sv << client_name;
+      if (it->second.ended) {
+        // The ended session's removal did not get as far as saving what the user changed: do it now.
+        learn_locked(name, it->second, *monitor);
       }
-
-      // Another running Apollo owns it (cleanup_stale_locked() leaves those alone too): not ours to take over.
-      if (auto pid = read_owner_pid(name); pid && *pid != ::getpid() && process_alive(*pid)) {
-        BOOST_LOG(error) << "Hyprland virtual display: "sv << name << " belongs to running process "sv << *pid;
+      start_session(it->second);
+      const auto rule = rule_for_locked(name, it->second, mode, std::nullopt);
+      if (!apply_rule_locked(it->second, rule, mode)) {
+        BOOST_LOG(error) << "Hyprland virtual display: "sv << name << " did not take mode "sv << *rule.mode;
         return {};
       }
+      return name;
+    }
+
+    // Claim the name before touching an output this process does not own, and keep the claim through removing a
+    // leftover and creating the new one: another instance's stale cleanup takes an Apollo output without a live
+    // owner for a leftover, and another instance replacing or creating the same output has claimed it first. Another
+    // running Apollo's output (cleanup_stale_locked() leaves those alone too) is not ours to take over.
+    if (!claim_owner_file(name)) {
+      return {};
+    }
+    if (exists) {
       // Left over from a crash, or created under our naming scheme without an owner: start from a fresh output.
       BOOST_LOG(info) << "Hyprland virtual display: removing leftover output "sv << name << " before re-creating it"sv;
-      if (!remove_output_locked(name)) {
+      // The list is from before the claim: another instance's stale cleanup may have removed the leftover since.
+      if (!remove_output_locked(name) && monitor_listed_locked(name) != false) {
         BOOST_LOG(error) << "Hyprland virtual display: cannot remove leftover output "sv << name;
+        release_owner_file(name);
         return {};
       }
-      remove_owner_file(name);
     }
 
     const auto seen = added_count(name);
-    // Claim the name first: another instance's stale cleanup takes an Apollo output without a live owner for a
-    // leftover and would remove it.
-    write_owner_file(name);
     if (!ipc_->create_headless(name)) {
       BOOST_LOG(error) << "Hyprland virtual display: cannot create headless output "sv << name;
-      remove_owner_file(name);
+      release_owner_file(name);
       return {};
     }
     auto &entry = owned_[name];
@@ -330,7 +411,7 @@ namespace hyprland {
       // If that fails too, keep it owned: the caller's remove() (terminate() after a failed launch) tries again.
       if (remove_output_locked(name)) {
         owned_.erase(name);
-        remove_owner_file(name);
+        release_owner_file(name);
       }
       return {};
     };
@@ -456,7 +537,15 @@ namespace hyprland {
 
     std::lock_guard lock {mutex_};
     // Only what this backend created: after a failed create() the output may belong to another instance.
-    if (!owned_.contains(name) || !ensure_connected_locked()) {
+    const auto entry = owned_.find(name);
+    if (entry == owned_.end()) {
+      return false;
+    }
+    // The session is over whatever happens below: its app's new windows no longer go to the output, and an output
+    // that cannot be removed now is removed by the next stale cleanup (the caller may not try again).
+    entry->second.pgid = 0;
+    entry->second.ended = true;
+    if (!ensure_connected_locked()) {
       return false;
     }
 
@@ -467,15 +556,19 @@ namespace hyprland {
       return false;
     }
     const auto found = std::ranges::find(*monitors, name, &monitor_info_t::name);
-    const auto current = found == monitors->end() ? std::nullopt : std::make_optional(*found);
+    return finish_remove_locked(name, found == monitors->end() ? nullptr : &*found);
+  }
+
+  bool vdisplay_t::finish_remove_locked(const std::string &name, const monitor_info_t *current) {
+    const auto entry = owned_.find(name);
+    if (entry == owned_.end()) {
+      return false;
+    }
     std::optional<focus_t> restore_focus;
-    if (auto it = owned_.find(name); it != owned_.end()) {
-      it->second.pgid = 0;
-      if (current) {
-        learn_locked(name, it->second, *current);
-        if (current->focused) {
-          restore_focus = it->second.previous_focus;
-        }
+    if (current) {
+      learn_locked(name, entry->second, *current);
+      if (current->focused) {
+        restore_focus = entry->second.previous_focus;
       }
     }
 
@@ -490,7 +583,7 @@ namespace hyprland {
     }
     if (!current || removed) {
       owned_.erase(name);
-      remove_owner_file(name);
+      release_owner_file(name);
     }
     // Hyprland moves focus to some remaining monitor; put it back where it was before the stream.
     if (removed && restore_focus) {
@@ -580,16 +673,25 @@ namespace hyprland {
       return;
     }
     const auto learned = learn_settings(entry.settings, *entry.baseline, now, entry.isolated, entry.scale_percent, entry.workspace);
-    if (learned == entry.settings) {
+    // Unchanged, and already in the file (an earlier write that failed is retried).
+    if (learned == entry.settings && !entry.settings_dirty) {
       return;
     }
-    BOOST_LOG(info) << "Hyprland virtual display: remembering "sv << name << " settings "sv << settings_to_json(learned).dump()
+    // Only what changed since the file was read goes into it: fields edited there meanwhile stay.
+    const auto fresh = store_.load(name, entry.file_settings);
+    const auto merged = merge_changes(fresh, entry.file_settings, learned);
+    BOOST_LOG(info) << "Hyprland virtual display: remembering "sv << name << " settings "sv << settings_to_json(merged).dump()
                     << " (was "sv << settings_to_json(entry.settings).dump() << ')';
-    if (!store_.save(name, learned)) {
+    entry.settings_dirty = !store_.save(name, merged);
+    if (entry.settings_dirty) {
       BOOST_LOG(warning) << "Hyprland virtual display: cannot save settings to "sv << store_.path().string();
+      // What the file has now: a later retry must not take its edits for this session's changes.
+      entry.file_settings = fresh;
+    } else {
+      entry.file_settings = merged;
     }
     // Rules built later in this session (set_hdr) must carry the user's changes rather than undo them.
-    entry.settings = learned;
+    entry.settings = merged;
   }
 
   bool vdisplay_t::focus_monitor_locked(const std::string &monitor) {
@@ -713,21 +815,30 @@ namespace hyprland {
   void vdisplay_t::reapply_loop() {
     while (true) {
       bool reload = false;
+      bool cleanup = false;
       std::vector<std::string> windows;
       {
         std::unique_lock lock {events_mutex_};
         events_cv_.wait(lock, [this]() {
-          return reload_pending_ || !opened_windows_.empty() || stopping_;
+          return cleanup_requested_ || reload_pending_ || !opened_windows_.empty() || stopping_;
         });
         if (stopping_) {
           return;
         }
+        cleanup = std::exchange(cleanup_requested_, false);
         reload = std::exchange(reload_pending_, false);
         windows.assign(opened_windows_.begin(), opened_windows_.end());
         opened_windows_.clear();
       }
 
       // events_mutex_ is released before taking mutex_: an operation holding mutex_ may be waiting on events.
+      if (cleanup) {
+        // Takes mutex_ itself, and checks again what is still pending.
+        cleanup_stale(true);
+        if (!reload && windows.empty()) {
+          continue;
+        }
+      }
       std::lock_guard lock {mutex_};
       if (!ipc_) {
         continue;
@@ -763,7 +874,7 @@ namespace hyprland {
       const bool exists = options_.instance_exists && options_.instance_exists();
       status_ = exists ? status_e::failed : status_e::unavailable;
       if (exists) {
-        BOOST_LOG(warning) << "Hyprland virtual display: a running Hyprland instance does not answer on its control socket"sv;
+        BOOST_LOG(warning) << "Hyprland virtual display: a Hyprland instance was detected, but its control socket did not answer"sv;
       } else {
         BOOST_LOG(debug) << "Hyprland virtual display: not running under Hyprland"sv;
       }
@@ -911,22 +1022,45 @@ namespace hyprland {
     return true;
   }
 
-  void vdisplay_t::cleanup_stale_locked() {
+  void vdisplay_t::cleanup_stale_locked(bool only_if_pending) {
     auto monitors = monitors_locked();
     if (!monitors) {
       return;
     }
     for (const auto &m : *monitors) {
+      if (only_if_pending) {
+        break;  // only this process's ended sessions
+      }
       if (!is_vdisplay_output_name(m.name) || owned_.contains(m.name)) {
         continue;
       }
-      if (auto pid = read_owner_pid(m.name); pid && *pid != ::getpid() && process_alive(*pid)) {
-        BOOST_LOG(info) << "Hyprland virtual display: leaving "sv << m.name << " alone, it belongs to running process "sv << *pid;
+      // Under the lock, so an instance claiming the name meanwhile is seen as its owner. Without it, no orphan is
+      // touched; this process's ended sessions below still are.
+      file_lock_t lock {owner_lock_path()};
+      if (!lock.acquired()) {
+        break;
+      }
+      if (auto owner = read_owner(m.name); owner && other_owner_alive(*owner)) {
+        BOOST_LOG(info) << "Hyprland virtual display: leaving "sv << m.name << " alone, it belongs to running process "sv << owner->pid;
         continue;
       }
       BOOST_LOG(info) << "Hyprland virtual display: removing stale output "sv << m.name << " left by a previous run"sv;
       if (remove_output_locked(m.name)) {
         remove_owner_file(m.name);
+      }
+    }
+    // Then outputs of ended sessions that remove() could not take away, as remove() would have finished them (saving
+    // what the user changed, giving focus back). The snapshot still lists them: the loop above left owned outputs alone.
+    std::vector<std::string> ended;
+    for (const auto &[name, entry] : owned_) {
+      if (entry.ended) {
+        ended.push_back(name);
+      }
+    }
+    for (const auto &name : ended) {
+      const auto found = std::ranges::find(*monitors, name, &monitor_info_t::name);
+      if (finish_remove_locked(name, found == monitors->end() ? nullptr : &*found) || found == monitors->end()) {
+        BOOST_LOG(info) << "Hyprland virtual display: removed "sv << name << " of an ended session"sv;
       }
     }
   }
@@ -969,38 +1103,119 @@ namespace hyprland {
     }
   }
 
-  void vdisplay_t::write_owner_file(const std::string &name) {
+  bool vdisplay_t::write_owner_file(const std::string &name) {
     if (options_.state_dir.empty()) {
-      return;
+      return true;
     }
     std::error_code ec;
     std::filesystem::create_directories(options_.state_dir, ec);
     std::ofstream out {options_.state_dir / name, std::ios::trunc};
-    out << ::getpid() << '\n';
+    if (!out) {
+      // Not opened, so not truncated either: whatever is there (another instance's claim?) stays.
+      BOOST_LOG(error) << "Hyprland virtual display: cannot open "sv << (options_.state_dir / name).string();
+      return false;
+    }
+    out << ::getpid();
+    if (const auto start = process_start_time(::getpid())) {
+      out << ' ' << *start;
+    }
+    out << '\n';
     out.close();
     if (!out) {
-      BOOST_LOG(debug) << "Hyprland virtual display: cannot write "sv << (options_.state_dir / name).string();
+      // Truncated by this writer: a partial record is worse than none.
+      BOOST_LOG(error) << "Hyprland virtual display: cannot write "sv << (options_.state_dir / name).string();
+      remove_owner_file(name);
+      return false;
     }
+    return true;
   }
 
-  void vdisplay_t::remove_owner_file(const std::string &name) {
+  std::filesystem::path vdisplay_t::owner_lock_path() const {
+    if (options_.state_dir.empty()) {
+      return {};
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(options_.state_dir, ec);
+    return options_.state_dir / ".lock";
+  }
+
+  bool vdisplay_t::claim_owner_file(const std::string &name) {
+    if (options_.state_dir.empty()) {
+      return true;
+    }
+    file_lock_t lock {owner_lock_path()};
+    if (!lock.acquired()) {
+      return false;
+    }
+    if (auto owner = read_owner(name); owner && other_owner_alive(*owner)) {
+      BOOST_LOG(error) << "Hyprland virtual display: "sv << name << " belongs to running process "sv << owner->pid;
+      return false;
+    }
+    return write_owner_file(name);
+  }
+
+  void vdisplay_t::release_owner_file(const std::string &name) {
     if (options_.state_dir.empty()) {
       return;
     }
-    std::error_code ec;
-    std::filesystem::remove(options_.state_dir / name, ec);
+    file_lock_t lock {owner_lock_path()};
+    if (!lock.acquired()) {
+      // Retried by the next cleanup_stale(), unless this process uses the name again by then.
+      pending_owner_releases_.insert(name);
+      return;
+    }
+    // Retried by the next cleanup_stale(), like a release that could not lock: one that could not delete the file,
+    // and one that could not read it (unless it is gone).
+    const auto owner = read_owner(name);
+    if (!owner) {
+      std::error_code ec;
+      if (std::filesystem::exists(options_.state_dir / name, ec) || ec) {
+        pending_owner_releases_.insert(name);
+      }
+    } else if (owner->pid == ::getpid() && !remove_owner_file(name)) {
+      pending_owner_releases_.insert(name);
+    }
   }
 
-  std::optional<int> vdisplay_t::read_owner_pid(const std::string &name) {
+  bool vdisplay_t::remove_owner_file(const std::string &name) {
+    if (options_.state_dir.empty()) {
+      return true;
+    }
+    std::error_code ec;
+    std::filesystem::remove(options_.state_dir / name, ec);
+    if (ec) {
+      BOOST_LOG(warning) << "Hyprland virtual display: cannot remove the owner file of "sv << name << ": "sv << ec.message();
+    }
+    return !ec;
+  }
+
+  std::optional<vdisplay_t::owner_t> vdisplay_t::read_owner(const std::string &name) const {
     if (options_.state_dir.empty()) {
       return std::nullopt;
     }
     std::ifstream in {options_.state_dir / name};
-    int pid = 0;
-    if (!(in >> pid)) {
+    owner_t owner;
+    if (!(in >> owner.pid)) {
       return std::nullopt;
     }
-    return pid;
+    if (std::uint64_t start = 0; in >> start) {
+      owner.start_time = start;
+    }
+    return owner;
+  }
+
+  bool vdisplay_t::other_owner_alive(const owner_t &owner) {
+    if (owner.pid <= 0 || owner.pid == ::getpid() || (::kill(owner.pid, 0) != 0 && errno != EPERM)) {
+      return false;
+    }
+    // A live PID with another start time is a crashed owner's, reused by the kernel. Without a recorded start time
+    // (an owner file from before they were recorded) or a readable one, the PID counts.
+    if (owner.start_time) {
+      if (const auto now = process_start_time(owner.pid); now && *now != *owner.start_time) {
+        return false;
+      }
+    }
+    return true;
   }
 }  // namespace hyprland
 
@@ -1021,8 +1236,12 @@ namespace platf::vdisplay {
     return backend().status();
   }
 
-  void cleanup_stale() {
-    if (backend().status() == status_e::ok) {
+  void cleanup_stale(bool only_if_pending) {
+    if (only_if_pending) {
+      // On the backend's worker thread: a cached app list must not wait for a Hyprland that does not answer. The
+      // retry reconnects first, whatever the status says.
+      backend().request_pending_cleanup();
+    } else if (backend().status() == status_e::ok) {
       backend().cleanup_stale();
     }
   }
