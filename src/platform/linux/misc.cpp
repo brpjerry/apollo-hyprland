@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -708,23 +709,18 @@ namespace platf {
         words->front() = program;
         line = command::to_string(*words);
       }
-      // Only the absolute directories of Apollo's PATH: a relative one would be relative to whatever directory the
-      // lookup started from.
-      bp::environment apollo_path;
-      {
-        std::string dirs;
-        const auto own = boost::this_process::environment();
-        if (const auto path_var = own.find("PATH"); path_var != own.end()) {
-          for (const auto &dir : path_var->to_vector()) {
-            if (boost::filesystem::path {dir}.is_absolute()) {
-              dirs += (dirs.empty() ? "" : ":") + dir;
-            }
+      // Only the absolute directories of Apollo's PATH (a relative one would be relative to wherever the lookup
+      // started), and nothing else: with none, no launcher is found.
+      std::vector<boost::filesystem::path> launcher_dirs;
+      if (const char *own_path = std::getenv("PATH")) {
+        for (const auto entry : std::views::split(std::string_view {own_path}, ':')) {
+          if (boost::filesystem::path dir {std::string {entry.begin(), entry.end()}}; dir.is_absolute()) {
+            launcher_dirs.push_back(std::move(dir));
           }
         }
-        apollo_path["PATH"] = dirs;
       }
       for (auto *launcher : {&options.pkexec, &options.sudo}) {
-        if (const auto path = find_in_path(*launcher, apollo_path, "/"); !path.empty()) {
+        if (const auto path = bp::search_path(*launcher, launcher_dirs); !path.empty()) {
           *launcher = path.string();
         }
       }

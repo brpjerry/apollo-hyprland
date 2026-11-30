@@ -109,7 +109,19 @@ namespace platf::command {
     for (const auto dir : std::views::split(std::string_view {elevated_search_path}, ':')) {
       const auto candidate = std::filesystem::path {std::string_view {dir.begin(), dir.end()}} / name;
       std::error_code ec;
-      if (std::filesystem::is_regular_file(candidate, ec)) {
+      const auto status = std::filesystem::status(candidate, ec);
+      if (ec) {
+        // A link into a directory only root may enter: let the launcher decide.
+        std::error_code link_ec;
+        if (ec == std::errc::permission_denied && std::filesystem::is_symlink(std::filesystem::symlink_status(candidate, link_ec))) {
+          return candidate.string();
+        }
+        continue;
+      }
+      // Some execute bit: root may run it even if Apollo may not. A copy with none was disabled; look further.
+      using perms = std::filesystem::perms;
+      constexpr auto execute_bits = perms::owner_exec | perms::group_exec | perms::others_exec;
+      if (std::filesystem::is_regular_file(status) && (status.permissions() & execute_bits) != perms::none) {
         return candidate.string();
       }
     }

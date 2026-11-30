@@ -33,7 +33,9 @@ namespace platf::command {
   /**
    * @brief Find an elevated command's program in elevated_search_path.
    *
-   * Any regular file counts, also one only root may execute: Apollo's own execute permission says nothing about root's.
+   * A regular file with some execute bit counts, also one only root may execute (Apollo's own execute permission says
+   * nothing about root's); one with none is skipped. A symlink Apollo cannot follow (into a directory only root may
+   * enter) counts too, for the launcher to decide.
    * @param name The program name, without a directory.
    * @return Its path, or empty if no directory has it.
    */
