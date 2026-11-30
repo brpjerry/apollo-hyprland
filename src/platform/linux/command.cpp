@@ -10,10 +10,9 @@
 #include <array>
 #include <cctype>
 #include <filesystem>
+#include <ranges>
+#include <system_error>
 #include <utility>
-
-// lib includes
-#include <boost/program_options/parsers.hpp>
 
 namespace platf::command {
   namespace {
@@ -39,19 +38,95 @@ namespace platf::command {
       return terminals;
     }
 
-    std::optional<std::vector<std::string>> split(const std::string &cmd) {
-      try {
-        auto words = boost::program_options::split_unix(cmd);
-        if (words.empty()) {
+  }  // namespace
+
+  std::optional<std::vector<std::string>> split(std::string_view cmd) {
+    std::vector<std::string> words;
+    std::string word;
+    bool in_word = false;  // Set by any character or quote, so '' and "" give an empty word.
+
+    for (std::size_t i = 0; i < cmd.size(); ++i) {
+      char c = cmd[i];
+      if (c == '\\' && i + 1 < cmd.size() && cmd[i + 1] == '\n') {
+        // A backslash and newline join lines.
+        ++i;
+        continue;
+      }
+      if (c == ' ' || c == '\t' || c == '\n') {
+        if (in_word) {
+          words.push_back(std::move(word));
+          word.clear();
+          in_word = false;
+        }
+        continue;
+      }
+
+      in_word = true;
+      if (c == '\\') {
+        if (++i == cmd.size()) {
+          // A trailing backslash stays, as with `sh -c 'echo a\'`.
+          word += c;
+        } else {
+          word += cmd[i];
+        }
+      } else if (c == '\'') {
+        auto end = cmd.find('\'', i + 1);
+        if (end == std::string_view::npos) {
           return std::nullopt;
         }
-        return words;
-      } catch (...) {
-        // Unbalanced quotes and the like.
-        return std::nullopt;
+        word.append(cmd.substr(i + 1, end - i - 1));
+        i = end;
+      } else if (c == '"') {
+        for (++i;; ++i) {
+          if (i == cmd.size()) {
+            return std::nullopt;
+          }
+          if (cmd[i] == '"') {
+            break;
+          }
+          if (cmd[i] == '\\' && i + 1 < cmd.size() && std::string_view {"$`\"\\\n"}.find(cmd[i + 1]) != std::string_view::npos) {
+            if (cmd[++i] != '\n') {
+              word += cmd[i];
+            }
+            continue;
+          }
+          word += cmd[i];
+        }
+      } else {
+        word += c;
       }
     }
-  }  // namespace
+    if (in_word) {
+      words.push_back(std::move(word));
+    }
+    if (words.empty()) {
+      return std::nullopt;
+    }
+    return words;
+  }
+
+  std::string find_elevated_program(const std::string &name) {
+    for (const auto dir : std::views::split(std::string_view {elevated_search_path}, ':')) {
+      const auto candidate = std::filesystem::path {std::string_view {dir.begin(), dir.end()}} / name;
+      std::error_code ec;
+      const auto status = std::filesystem::status(candidate, ec);
+      if (ec) {
+        // A link into a directory only root may enter: let the launcher decide.
+        std::error_code link_ec;
+        if (ec == std::errc::permission_denied && std::filesystem::is_symlink(std::filesystem::symlink_status(candidate, link_ec))) {
+          return candidate.string();
+        }
+        continue;
+      }
+      // Some execute bit: root may run it even if Apollo may not. A copy with none was disabled; look further.
+      using perms = std::filesystem::perms;
+      constexpr auto execute_bits = perms::owner_exec | perms::group_exec | perms::others_exec;
+      if (std::filesystem::is_regular_file(status) && (status.permissions() & execute_bits) != perms::none) {
+        return candidate.string();
+      }
+    }
+    return {};
+  }
 
   elevation_e parse_elevation(std::string_view value) {
     if (value == "sudo") {
@@ -90,23 +165,23 @@ namespace platf::command {
     }
 
     if (!options.elevated) {
-      return plan_t {};
+      return plan_t {std::move(*words), false};
     }
 
     std::vector<std::string> argv;
     switch (options.elevation) {
       case elevation_e::pkexec:
-        argv = {"pkexec"};
+        argv = {options.pkexec};
         break;
       case elevation_e::sudo:
-        argv = {"sudo", "-n", "--"};
+        argv = {options.sudo, "-n", "--"};
         break;
       case elevation_e::terminal:
         if (options.terminal.empty()) {
           return std::nullopt;
         }
         argv = options.terminal;
-        argv.insert(argv.end(), {"sudo", "--"});
+        argv.insert(argv.end(), {options.sudo, "--"});
         break;
     }
 
