@@ -1974,14 +1974,19 @@ namespace video {
     // A session on a virtual display captures that display and nothing else, also after a reinit; monitor switches
     // don't apply to it.
     const auto pinned_display = pinned_capture_display();
+    // The output this worker captures. Other workers (one per encoder backend) can publish another one in
+    // proc::proc.display_name, so the reinitialization budget compares with this instead.
+    std::string captured_output;
     if (!pinned_display.empty()) {
       disp = open_pinned_display(encoder.platform_formats->dev_type, pinned_display, capture_ctxs.front().config);
       if (!disp) {
         return;
       }
       applied_display_generation = capture_display_switches().poll(switch_display_event).generation;
+      captured_output = pinned_display;
     } else if (!proc::proc.display_name.empty()) {
-      disp = platf::display(encoder.platform_formats->dev_type, proc::proc.display_name, capture_ctxs.front().config);
+      captured_output = proc::proc.display_name;
+      disp = platf::display(encoder.platform_formats->dev_type, captured_output, capture_ctxs.front().config);
     }
     if (!disp) {
       // Get all the monitor names now, rather than at boot, to
@@ -1991,6 +1996,7 @@ namespace video {
       disp = platf::display(encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
       if (disp) {
         proc::proc.display_name = display_names[display_p];
+        captured_output = display_names[display_p];
       } else {
         return;
       }
@@ -2222,8 +2228,9 @@ namespace video {
               if (disp) {
                 // Another output (switched to, or picked after the previous one disappeared): its own failures count,
                 // not the previous output's. Reopening the same output keeps its count, whatever was requested.
-                if (display_names[display_p] != proc::proc.display_name) {
+                if (display_names[display_p] != captured_output) {
                   reinit_budget = reinit_budget_t {max_reinits};
+                  captured_output = display_names[display_p];
                 }
                 proc::proc.display_name = display_names[display_p];
                 break;
