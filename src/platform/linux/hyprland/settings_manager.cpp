@@ -1094,18 +1094,19 @@ namespace hyprland::dd {
     if (const auto *saved = state.find(plan.target); revert_incomplete_ && saved && !saved->active_workspace.empty()) {
       wanted_workspace = saved->active_workspace;
     }
-    if (auto after = compositor_->layout()) {
-      const auto *target_after = after->find(plan.target);
-      if (target_before && target_after && target_after->enabled && !wanted_workspace.empty() && target_after->active_workspace != wanted_workspace && (!after->workspaces_listed || after->find_workspace(wanted_workspace))) {
-        if (!compositor_->show_workspace(plan.target, wanted_workspace)) {
-          BOOST_LOG(error) << "Hyprland display device: cannot show workspace "sv << wanted_workspace << " on "sv << plan.target << " again; reverting"sv;
-          std::ignore = revert(false);
-          return ApplyResult::ApiTemporarilyUnavailable;
-        }
-      }
-      if (target_after && target_after->enabled && !target_after->focused && (plan.focus_target || (target_before && target_before->focused))) {
-        compositor_->focus_monitor(plan.target);
-      }
+    // Without any layout now, whether the target still shows it is not known: show it anyway.
+    const auto after = compositor_->layout();
+    const auto *target_after = after ? after->find(plan.target) : nullptr;
+    const bool show_again = target_before && !wanted_workspace.empty() &&
+                            (!after || (target_after && target_after->enabled && target_after->active_workspace != wanted_workspace &&
+                                        (!after->workspaces_listed || after->find_workspace(wanted_workspace))));
+    if (show_again && !compositor_->show_workspace(plan.target, wanted_workspace)) {
+      BOOST_LOG(error) << "Hyprland display device: cannot show workspace "sv << wanted_workspace << " on "sv << plan.target << " again; reverting"sv;
+      std::ignore = revert(false);
+      return ApplyResult::ApiTemporarilyUnavailable;
+    }
+    if (target_after && target_after->enabled && !target_after->focused && (plan.focus_target || (target_before && target_before->focused))) {
+      compositor_->focus_monitor(plan.target);
     }
 
     revert_incomplete_ = false;
@@ -1234,7 +1235,13 @@ namespace hyprland::dd {
   }
 
   RevertResult settings_manager_t::revertSettings() {
-    return revert(true);
+    const auto result = revert(true);
+    // Both come after every reachable workspace was put back: only an unplugged monitor, or the state file, is
+    // left. What the remaining monitors show from now on is the user's, not the stream's.
+    if (result == RevertResult::TopologyIsInvalid || result == RevertResult::PersistenceSaveFailed) {
+      revert_incomplete_ = false;
+    }
+    return result;
   }
 
   bool settings_manager_t::resetPersistence() {
