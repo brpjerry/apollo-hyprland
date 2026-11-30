@@ -318,29 +318,14 @@ namespace nvhttp {
     client_t &client = client_root;
     nlohmann::json named_cert_nodes = nlohmann::json::array();
 
-    std::unordered_map<std::string, int> name_counts;
-
     for (auto &named_cert_p : client.named_devices) {
       // Persist every record, duplicates included: is_client_enabled() rejects a certificate with several records, and
       // dropping all but the first would authorize it again after a restart. Re-pairing resolves the duplicates.
       {
         nlohmann::json named_cert_node = nlohmann::json::object();
-        std::string base_name = named_cert_p->name;
-        // Remove a duplicate number this writer added (" (2)"), but no other parentheses: "Phone (work)" stays.
-        if (const auto pos = base_name.rfind(" ("); pos != std::string::npos && base_name.ends_with(')')) {
-          const auto digits = std::string_view {base_name}.substr(pos + 2, base_name.size() - pos - 3);
-          if (!digits.empty() && std::ranges::all_of(digits, [](const char c) {
-                return c >= '0' && c <= '9';
-              })) {
-            base_name.resize(pos);
-          }
-        }
-        int count = name_counts[base_name]++;
-        std::string final_name = base_name;
-        if (count > 0) {
-          final_name += " (" + std::to_string(count + 1) + ")";
-        }
-        named_cert_node["name"] = final_name;
+        // Saved as stored: clients are identified by UUID, and nothing needs their names to be unique (they are
+        // only shown and logged), so two clients may share one.
+        named_cert_node["name"] = named_cert_p->name;
         named_cert_node["cert"] = named_cert_p->cert;
         named_cert_node["uuid"] = named_cert_p->uuid;
         named_cert_node["display_mode"] = named_cert_p->display_mode;
