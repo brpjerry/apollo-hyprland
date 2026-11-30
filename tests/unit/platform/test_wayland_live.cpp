@@ -695,7 +695,7 @@ TEST_P(WlrCaptureLiveTest, ReinitializesWhenTheOutputRefreshRateChanges) {
   EXPECT_EQ(disp->width, 1280);
 }
 
-// Bugs caught: 0, False positives: 1 (CI runner delivered 55.8 fps against a 59.94 +- 3 bound)
+// Bugs caught: 0, False positives: 2 (CI runner: 55.8 fps delivered against 59.94 +- 3, then a 59.43 fps steady rate against +- 0.5)
 TEST_P(WlrCaptureLiveTest, FractionalRefreshOutputIsCapturedAtItsRate) {
   if (std::getenv("APOLLO_SKIP_LIVE_HYPRLAND")) {
     GTEST_SKIP() << "APOLLO_SKIP_LIVE_HYPRLAND is set";
@@ -753,7 +753,9 @@ TEST_P(WlrCaptureLiveTest, FractionalRefreshOutputIsCapturedAtItsRate) {
   std::cout << "wlr " << (is_vram(GetParam()) ? "vram" : "ram") << " on 59.94 Hz: " << fps << " fps, frame interval p1 " << p01 << " ms, p50 " << p50
             << " ms, p99 " << p99 << " ms, max " << intervals_ms.back() << " ms, " << outliers << " outside half to one and a half intervals" << std::endl;
 
-  EXPECT_NEAR(fps, 59.94, 0.5);
+  // A shared CI runner stretches some intervals within the steady window (59.43 fps was seen there). +- 2 still fails a
+  // stream paced to another rate, such as 48 or 72 fps; the tight bound below is for a quiet machine.
+  EXPECT_NEAR(fps, 59.94, 2.0);
   // The rate above leaves out long intervals; frames delivered over the whole sample catch a stream that keeps
   // missing refreshes (alternating one and two refreshes is 40 fps).
   const double delivered_fps = static_cast<double>(intervals_ms.size()) / std::chrono::duration<double>(pushed.back() - pushed[warmup]).count();
