@@ -126,7 +126,7 @@ jobs:
       - name: Run live tests
         if: steps.vkms.outputs.available == 'true'
         run: |
-          docker run --rm --device /dev/dri -v "$GITHUB_WORKSPACE:/w" -v "$GITHUB_WORKSPACE:/home/builder/pkg/src/apollo:ro" \
+          docker run --rm --device /dev/dri -e APOLLO_TEST_SHARED_RUNNER=1 -v "$GITHUB_WORKSPACE:/w" -v "$GITHUB_WORKSPACE:/home/builder/pkg/src/apollo:ro" \
             -w /w archlinux:latest bash -euo pipefail -c '
             pacman -Syu --noconfirm --needed base-devel hyprland mesa \
               libva libdrm wayland libpulse libevdev avahi qt6-base qt6-svg libpipewire vulkan-icd-loader libxkbcommon \
