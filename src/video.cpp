@@ -2099,8 +2099,9 @@ namespace video {
     platf::set_thread_name("video::capture");
     platf::adjust_thread_priority(platf::thread_priority_e::critical);
 
-    // Five reopens in a row without a single frame: the backend fails the same way every time.
-    reinit_budget_t reinit_budget {5};
+    // Five reopens in a row of the same display without a single frame: the backend fails the same way every time.
+    constexpr int max_reinits = 5;
+    reinit_budget_t reinit_budget {max_reinits};
 
     while (capture_ctx_queue->running()) {
       bool artificial_reinit = false;
@@ -2159,8 +2160,14 @@ namespace video {
         case platf::capture_e::reinit:
           {
             if (!switching_display && !reinit_budget.allow_reinit()) {
-              BOOST_LOG(error) << "Capture reinitialized 5 times in a row without producing a frame; stopping it"sv;
-              return;
+              // A pending switch to another display gets its own tries: the backend may have returned before the
+              // capture callback could notice the request.
+              const bool switch_pending = pinned_display.empty() &&
+                                          capture_display_switches().poll(switch_display_event).generation != applied_display_generation;
+              if (!switch_pending) {
+                BOOST_LOG(error) << "Capture reinitialized "sv << max_reinits << " times in a row without producing a frame; stopping it"sv;
+                return;
+              }
             }
             reinit_event.raise(true);
 
@@ -2208,7 +2215,12 @@ namespace video {
               refresh_displays(encoder.platform_formats->dev_type, display_names, display_p, proc::proc.display_name);
 
               // Process any pending display switch with the new list of displays
+              const auto previous_generation = applied_display_generation;
               capture_display_switches().poll(switch_display_event).apply(display_p, display_names.size(), applied_display_generation);
+              if (applied_display_generation != previous_generation) {
+                // Another display: its own failures count, not the previous one's.
+                reinit_budget = reinit_budget_t {max_reinits};
+              }
 
               // reset_display() will sleep between retries
               reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
