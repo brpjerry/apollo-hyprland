@@ -508,6 +508,7 @@ namespace nvhttp {
     nlohmann::json root = has_root ? tree["root"] : nlohmann::json::object();
     const auto uid = root.contains("uniqueid") && root["uniqueid"].is_string() ? root["uniqueid"].get<std::string>() : std::string {};
     bool repaired_id = false;
+    bool repaired_client_uuid = false;
     try {
       http::uuid = uuid_util::uuid_t::parse(uid);
       http::unique_id = uid;
@@ -554,6 +555,11 @@ namespace nvhttp {
         named_cert_p->name = util::get_non_string_json_value<std::string>(el, "name", "");
         named_cert_p->cert = util::get_non_string_json_value<std::string>(el, "cert", "");
         named_cert_p->uuid = util::get_non_string_json_value<std::string>(el, "uuid", "");
+        if (named_cert_p->uuid.empty()) {
+          // The Web UI and the API address clients by UUID and reject an empty one: give it one, keeping the rest.
+          named_cert_p->uuid = uuid_util::uuid_t::generate().string();
+          repaired_client_uuid = true;
+        }
         named_cert_p->display_mode = util::get_non_string_json_value<std::string>(el, "display_mode", "");
         named_cert_p->perm = (PERM)(util::get_non_string_json_value<uint32_t>(el, "perm", (uint32_t)PERM::_all)) & PERM::_all;
         named_cert_p->enable_legacy_ordering = util::get_non_string_json_value<bool>(el, "enable_legacy_ordering", true);
@@ -577,7 +583,8 @@ namespace nvhttp {
     std::lock_guard lock {client_auth_mutex()};
     client_root = std::move(client);
     rebuild_client_cert_chain();
-    if (repaired_id && !config::sunshine.flags[config::flag::FRESH_STATE]) {
+    // Saved right away, so the repaired identifiers stay the same across restarts.
+    if ((repaired_id || repaired_client_uuid) && !config::sunshine.flags[config::flag::FRESH_STATE]) {
       save_state();
     }
   }

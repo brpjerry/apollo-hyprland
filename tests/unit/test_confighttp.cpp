@@ -2508,6 +2508,66 @@ TEST_F(ConfigHttpTest, AClientUpdateNeedsAUuid) {
   EXPECT_EQ(json::parse(response->content.string()).at("status"), true);
 }
 
+// A client stored without a UUID (a hand-edited or older state file) must stay manageable: the API rejects an
+// empty UUID, so loading gives it one.
+// Bugs caught: 0, False positives: 1
+TEST_F(ConfigHttpTest, AClientStoredWithoutAUuidGetsOneAndCanBeDisabled) {
+  using json = nlohmann::json;
+  const auto state_file = std::filesystem::path {SUNSHINE_TEST_BIN_DIR} / "confighttp_empty_uuid_state.json";
+
+  /**
+   * @brief Put back the state file setting, the clients and the host identity (which loading the state sets).
+   */
+  struct restore_t {
+    std::filesystem::path state_file;  ///< Test state file to remove.
+    std::string file_state = config::nvhttp.file_state;  ///< State file setting to restore.
+    bool fresh_state = config::sunshine.flags[config::flag::FRESH_STATE];  ///< Fresh-state flag to restore.
+    uuid_util::uuid_t host_uuid = http::uuid;  ///< Host UUID to restore.
+    std::string unique_id = http::unique_id;  ///< Host unique ID to restore.
+
+    /**
+     * @brief Restore everything the test changed.
+     */
+    ~restore_t() {
+      nvhttp::test_support::reset_client_state();
+      std::error_code ignored;
+      std::filesystem::remove(state_file, ignored);
+      config::nvhttp.file_state = file_state;
+      config::sunshine.flags[config::flag::FRESH_STATE] = fresh_state;
+      http::uuid = host_uuid;
+      http::unique_id = unique_id;
+    }
+  } restore {state_file};
+
+  config::nvhttp.file_state = state_file.string();
+  config::sunshine.flags[config::flag::FRESH_STATE] = false;
+  const auto credentials = crypto::gen_creds("Sunshine Unnamed Client", 2048);
+  {
+    std::ofstream out(state_file);
+    out << json {{"root", {{"uniqueid", "0123abcd-0000-4000-8000-000000000001"}, {"named_devices", json::array({json {{"name", "Old phone"}, {"cert", credentials.x509}, {"uuid", ""}, {"perm", static_cast<std::uint32_t>(crypto::PERM::_default)}}})}}}}.dump();
+  }
+  nvhttp::test_support::reset_client_state();
+  nvhttp::test_support::reload_client_state();
+
+  const auto clients = nvhttp::get_all_clients();
+  ASSERT_EQ(clients.size(), 1U);
+  const auto uuid = clients.at(0).at("uuid").get<std::string>();
+  EXPECT_FALSE(uuid.empty());
+  EXPECT_EQ(clients.at(0).at("name"), "Old phone");
+  EXPECT_EQ(clients.at(0).at("perm"), static_cast<std::uint32_t>(crypto::PERM::_default));
+  EXPECT_EQ(nvhttp::get_cert_by_uuid(uuid), credentials.x509);
+  {
+    // The new UUID is saved, so it stays the same across restarts.
+    std::ifstream in(state_file);
+    EXPECT_EQ(json::parse(in).at("root").at("named_devices").at(0).at("uuid"), uuid);
+  }
+
+  const auto response = client->request("POST", "/api/clients/update", json {{"uuid", uuid}, {"enabled", false}}.dump(), authenticated_json_headers());
+  ASSERT_EQ(response->status_code, "200 OK");
+  EXPECT_EQ(json::parse(response->content.string()).at("status"), true);
+  EXPECT_EQ(nvhttp::get_all_clients().at(0).at("enabled"), false);
+}
+
 // Bugs caught: 0, False positives: 0
 TEST_F(ConfigHttpTest, RetryingUnpairsWithNothingPendingSucceeds) {
   const auto response = client->request("POST", "/api/clients/retry-unpairs", "{}", authenticated_json_headers());
