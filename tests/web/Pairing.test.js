@@ -192,7 +192,7 @@ describe('client manager', () => {
   // Bugs caught: 0, False positives: 0
   it('shows the server error when a revocation is in effect but could not be saved', async () => {
     const wrapper = await mountManager()
-    const error = 'The change is in effect but could not be saved, and will be undone on restart'
+    const error = 'The change is in effect, but the save failed and it may be undone on restart'
     apiFetch.mockResolvedValueOnce(jsonResponse({ status: false, applied: true, error }))
 
     await wrapper.findAll('.btn-danger')[0].trigger('click')
@@ -206,7 +206,7 @@ describe('client manager', () => {
   // Bugs caught: 0, False positives: 0
   it('starts the next edit from the permissions a revocation left in force when it could not be saved', async () => {
     const wrapper = await mountManager()
-    const error = 'The change is in effect but could not be saved, and will be undone on restart'
+    const error = 'The change is in effect, but the save failed and it may be undone on restart'
     const revoked = jsonResponse({
       status: true,
       platform: 'linux',

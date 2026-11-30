@@ -114,8 +114,7 @@ namespace nvhttp {
   struct client_change_t {
     bool applied = false;  ///< The change is in effect (false also when the client wasn't found).
     bool saved = true;  ///< The state file holds the change (true when nothing needed saving).
-    bool changed = true;  ///< For enabling or disabling: false when the client was already in that state.
-    std::string partly;  ///< For a request of several steps with different outcomes (in effect, or saved): each step's.
+    std::string partly;  ///< When the save failed and only part of a request stayed in effect: what stayed, what didn't.
 
     /**
      * @brief Whether the whole change is in effect and saved.
@@ -124,21 +123,6 @@ namespace nvhttp {
       return applied && saved && partly.empty();
     }
   };
-
-  /**
-   * @brief Outcome of one request that edits a client's settings and then enables or disables it.
-   *
-   * Each step saves the whole client state, so when the settings edit stayed in effect, a successful second save
-   * holds it too; and a successful settings save holds an enabled state the second step only repeated.
-   *
-   * @param settings Outcome of the settings edit.
-   * @param enabled Whether the request enabled the client (false: disabled it).
-   * @param enable Outcome of enabling or disabling.
-   * @return The request's outcome: in effect and saved when both steps are. When the steps' outcomes differ (only one
-   * took effect, or only one was saved), `applied` is true, `saved` says whether every step that took effect is
-   * saved, and `partly` describes each step.
-   */
-  client_change_t combine_client_changes(const client_change_t &settings, bool enabled, const client_change_t &enable);
 
   /**
    * @brief Whether a paired client may (still) stream: its certificate belongs to one enabled paired client.
@@ -484,9 +468,8 @@ namespace nvhttp {
    * @param uuid The UUID of the client.
    * @param enabled Whether the client should be enabled.
    * Disabling a client stops its streams, and the running app when no stream is left.
-   * @return Whether the change is in effect and saved. Enabling that can't be saved is undone; disabling stays in
-   * effect. The state is saved even when the client is already in it (`changed` false), so `saved` always says
-   * whether the file holds it now. A disable still stops the client's streams.
+   * @return Whether the change is in effect and saved (update_client() with only `enabled`). Enabling that can't be
+   * saved is undone; disabling stays in effect.
    */
   client_change_t set_client_enabled(std::string_view uuid, bool enabled);
   /**
@@ -562,6 +545,35 @@ namespace nvhttp {
   bool find_and_udpate_session_info(const std::string& uuid, const std::string& name, const crypto::PERM newPerm);
 
   /**
+   * @brief Apollo's per-client settings, as the Web UI edits them.
+   */
+  struct client_settings_t {
+    std::string name;  ///< Display name.
+    std::string display_mode;  ///< Display mode override, or empty.
+    cmd_list_t do_cmds;  ///< Commands run when the client connects.
+    cmd_list_t undo_cmds;  ///< Commands run when the client disconnects.
+    crypto::PERM perm;  ///< Permissions.
+    bool enable_legacy_ordering;  ///< Legacy app ordering for the client.
+    bool allow_client_commands;  ///< Whether the client's own commands may run.
+    bool always_use_virtual_display;  ///< Whether the client always streams a virtual display.
+  };
+
+  /**
+   * @brief Change a client's settings, its enabled state, or both, and save the client state once.
+   *
+   * Every change is made in memory first and then saved with one write. When that write fails, grants are undone
+   * (a settings edit that adds anything, enabling) and revocations stay in effect (a settings edit that only takes
+   * away, disabling), as an admin must be able to cut a client off. The certificate store is rebuilt only when the
+   * enabled state changes. Disabling stops the client's streams, and the running app when no stream is left.
+   *
+   * @param uuid The client's UUID.
+   * @param settings New settings, or no value to keep them.
+   * @param enabled New enabled state, or no value to keep it.
+   * @return Whether the change is in effect and saved. When only part of it stayed in effect, `partly` says which.
+   */
+  client_change_t update_client(const std::string &uuid, const std::optional<client_settings_t> &settings, std::optional<bool> enabled);
+
+  /**
    * @brief      Update device info
    *
    * @param[in]  uuid       The uuid string
@@ -629,6 +641,13 @@ namespace nvhttp {
      * @brief Clear in-memory paired-client records without changing persisted state.
      */
     void reset_client_state();
+
+    /**
+     * @brief How many times the paired-client certificate store was rebuilt.
+     *
+     * @return The count since the process started.
+     */
+    std::size_t cert_chain_rebuilds();
 
     /**
      * @brief Add a paired-client record for authorization tests.

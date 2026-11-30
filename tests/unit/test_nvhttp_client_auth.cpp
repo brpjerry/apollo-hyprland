@@ -668,7 +668,6 @@ TEST_F(UnsavableClientStateTest, RepeatingTheEnabledStateSavesIt) {
   const auto unchanged = nvhttp::set_client_enabled(uuid, true);
   EXPECT_TRUE(unchanged.applied);
   EXPECT_FALSE(unchanged.saved);
-  EXPECT_FALSE(unchanged.changed);
   EXPECT_TRUE(nvhttp::test_support::authorize_client_certificate(credentials.x509));
   expect_state_file_untouched();
 
@@ -687,31 +686,80 @@ TEST_F(UnsavableClientStateTest, RepeatingTheEnabledStateSavesIt) {
   EXPECT_EQ(clients.at(0).at("enabled"), false);
 }
 
-// One request removes a permission and repeats the enabled state while the file can't be written: neither is saved.
+/**
+ * @brief A client's settings for these tests, with the given permissions and connect commands.
+ *
+ * @param perm Permissions.
+ * @param do_cmds Commands run when the client connects.
+ * @return The settings.
+ */
+static nvhttp::client_settings_t settings_with(const crypto::PERM perm, const nvhttp::cmd_list_t &do_cmds = {}) {
+  return {.name = "kept", .display_mode = "", .do_cmds = do_cmds, .undo_cmds = {}, .perm = perm, .enable_legacy_ordering = true, .allow_client_commands = true, .always_use_virtual_display = false};
+}
+
+// One request, one write: a permission removal beside a repeated enabled state isn't confirmed by any other write.
 // Bugs caught: 0, False positives: 0
-TEST_F(UnsavableClientStateTest, ARepeatedStateDoesNotConfirmAnUnsavedSettingsChange) {
-  const auto removal = nvhttp::update_device_info(uuid, "kept", "", {}, {}, crypto::PERM::list, true, true, false);
-  ASSERT_TRUE(removal.applied);
-  ASSERT_FALSE(removal.saved);
-  const auto result = nvhttp::combine_client_changes(removal, true, nvhttp::set_client_enabled(uuid, true));
-  EXPECT_FALSE(result);
-  EXPECT_TRUE(result.applied);
-  EXPECT_FALSE(result.saved);
+TEST_F(UnsavableClientStateTest, ACombinedRequestReportsItsOneSave) {
+  const auto unsaved = nvhttp::update_client(uuid, settings_with(crypto::PERM::list), true);
+  EXPECT_FALSE(unsaved);
+  EXPECT_TRUE(unsaved.applied);
+  EXPECT_FALSE(unsaved.saved);
+  EXPECT_TRUE(unsaved.partly.empty());
+  EXPECT_EQ(nvhttp::get_all_clients().at(1).at("perm"), static_cast<std::uint32_t>(crypto::PERM::list));
+  expect_state_file_untouched();
+
+  // Once the file can be written, the same request saves both, with one write.
+  {
+    std::ofstream out(state_file);
+    out << "{}";
+  }
+  EXPECT_TRUE(nvhttp::update_client(uuid, settings_with(crypto::PERM::list), false));
+  nvhttp::test_support::reset_client_state();
+  nvhttp::test_support::reload_client_state();
+  const auto client = nvhttp::get_all_clients().at(1);
+  EXPECT_EQ(client.at("perm"), static_cast<std::uint32_t>(crypto::PERM::list));
+  EXPECT_EQ(client.at("enabled"), false);
+}
+
+// When the one save fails, the grant in a request is undone and the revocation beside it stays in effect.
+// Bugs caught: 0, False positives: 0
+TEST_F(UnsavableClientStateTest, AFailedSaveUndoesGrantsAndKeepsRevocations) {
+  // A permission grant and a disable: the disable stays, the grant goes.
+  const auto disable_kept = nvhttp::update_client(uuid, settings_with(crypto::PERM::_all), false);
+  EXPECT_FALSE(disable_kept);
+  EXPECT_TRUE(disable_kept.applied);
+  EXPECT_EQ(disable_kept.partly, "The save failed: disabling the client is in effect but may be undone on restart, and the settings change was not made.");
+  EXPECT_FALSE(nvhttp::test_support::authorize_client_certificate(credentials.x509));
+  EXPECT_EQ(nvhttp::get_all_clients().at(1).at("perm"), static_cast<std::uint32_t>(crypto::PERM::_default));
+
+  // A permission removal and an enable: the removal stays, the enable goes.
+  const auto removal_kept = nvhttp::update_client(uuid, settings_with(crypto::PERM::list), true);
+  EXPECT_TRUE(removal_kept.applied);
+  EXPECT_EQ(removal_kept.partly, "The save failed: the settings change is in effect but may be undone on restart, and enabling the client was not made.");
+  EXPECT_FALSE(nvhttp::test_support::authorize_client_certificate(credentials.x509));
+  EXPECT_EQ(nvhttp::get_all_clients().at(1).at("perm"), static_cast<std::uint32_t>(crypto::PERM::list));
+
+  // Both grants: nothing stays.
+  const auto both_undone = nvhttp::update_client(uuid, settings_with(crypto::PERM::_all), true);
+  EXPECT_FALSE(both_undone.applied);
+  EXPECT_TRUE(both_undone.partly.empty());
   expect_state_file_untouched();
 }
 
-// The settings write succeeded and the toggle only repeated the state it held: a failing second write undoes nothing.
+// Rebuilding the certificate store re-parses every enabled client's certificate: only a change of state needs it.
 // Bugs caught: 0, False positives: 0
-TEST(ClientChangeTest, ASavedSettingsChangeHoldsTheStateARepeatWrote) {
-  const nvhttp::client_change_t settings_saved {.applied = true, .saved = true};
-  const nvhttp::client_change_t repeat_unsaved {.applied = true, .saved = false, .changed = false};
-  const auto combined = nvhttp::combine_client_changes(settings_saved, true, repeat_unsaved);
-  EXPECT_TRUE(combined);
-  EXPECT_TRUE(combined.partly.empty());
+TEST_F(ClientAuthorizationTest, AnUnchangedEnabledStateDoesNotRebuildTheCertificates) {
+  const auto credentials = test_utils::certificates::generate_ca_credentials();
+  const auto uuid = nvhttp::test_support::add_client("paired", credentials.x509, true);
+  ASSERT_FALSE(uuid.empty());
 
-  // A real change whose write failed is still reported as undone on restart.
-  const nvhttp::client_change_t disable_unsaved {.applied = true, .saved = false};
-  EXPECT_FALSE(nvhttp::combine_client_changes(settings_saved, false, disable_unsaved));
+  const auto before = nvhttp::test_support::cert_chain_rebuilds();
+  EXPECT_TRUE(nvhttp::set_client_enabled(uuid, true));
+  EXPECT_TRUE(nvhttp::update_client(uuid, settings_with(crypto::PERM::list), true));
+  EXPECT_EQ(nvhttp::test_support::cert_chain_rebuilds(), before);
+  EXPECT_TRUE(nvhttp::set_client_enabled(uuid, false));
+  EXPECT_EQ(nvhttp::test_support::cert_chain_rebuilds(), before + 1);
+  EXPECT_FALSE(nvhttp::test_support::authorize_client_certificate(credentials.x509));
 }
 
 // The disable is in effect but not saved: repeating it must not report it saved, since a restart restores access.
@@ -817,47 +865,6 @@ TEST_F(ClientAuthorizationTest, FreshStateNeverWritesTheStateFile) {
 
   std::ifstream in(state_file);
   EXPECT_EQ(std::string(std::istreambuf_iterator<char>(in), {}), persistent);
-}
-
-// Bugs caught: 0, False positives: 0
-TEST(ClientChangeTest, ASuccessfulSecondSaveHoldsARevocationThatStayedInEffect) {
-  const nvhttp::client_change_t saved {.applied = true, .saved = true};
-  const nvhttp::client_change_t kept_unsaved {.applied = true, .saved = false};
-  const nvhttp::client_change_t undone {.applied = false, .saved = false};
-
-  // The revocation's first save failed, the disable's save wrote the whole state: both are saved.
-  EXPECT_TRUE(nvhttp::combine_client_changes(kept_unsaved, false, saved));
-  EXPECT_TRUE(nvhttp::combine_client_changes(kept_unsaved, true, saved));
-  // A grant that was undone beside a disable that took effect and was saved: the response says what happened to each.
-  const auto disable_beside_undone = nvhttp::combine_client_changes(undone, false, saved);
-  EXPECT_FALSE(disable_beside_undone);
-  EXPECT_TRUE(disable_beside_undone.applied);
-  EXPECT_TRUE(disable_beside_undone.saved);
-  EXPECT_EQ(disable_beside_undone.partly, "The settings change could not be saved, so it was not made. Disabling the client was made and saved.");
-  // A command removal that stayed in effect beside an enable that was undone.
-  const auto removal_beside_undone_enable = nvhttp::combine_client_changes(kept_unsaved, true, undone);
-  EXPECT_FALSE(removal_beside_undone_enable);
-  EXPECT_TRUE(removal_beside_undone_enable.applied);
-  EXPECT_FALSE(removal_beside_undone_enable.saved);
-  EXPECT_EQ(
-    removal_beside_undone_enable.partly,
-    "The settings change is in effect but could not be saved, and will be undone on restart. Enabling the client could not be saved, so it was not made."
-  );
-  EXPECT_TRUE(nvhttp::combine_client_changes(saved, true, saved).partly.empty());
-  // The settings were saved, then the disable's save failed: only the disable is undone on restart.
-  const auto disable_unsaved = nvhttp::combine_client_changes(saved, false, kept_unsaved);
-  EXPECT_FALSE(disable_unsaved);
-  EXPECT_TRUE(disable_unsaved.applied);
-  EXPECT_FALSE(disable_unsaved.saved);
-  EXPECT_EQ(
-    disable_unsaved.partly,
-    "The settings change was made and saved. Disabling the client is in effect but could not be saved, and will be undone on restart."
-  );
-  // Both saves failing is a failure to save.
-  const auto both_unsaved = nvhttp::combine_client_changes(kept_unsaved, false, kept_unsaved);
-  EXPECT_TRUE(both_unsaved.applied);
-  EXPECT_FALSE(both_unsaved.saved);
-  EXPECT_TRUE(nvhttp::combine_client_changes(saved, true, saved));
 }
 
 // Bugs caught: 0, False positives: 0

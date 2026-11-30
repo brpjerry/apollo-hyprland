@@ -658,7 +658,7 @@ namespace confighttp {
     }
     output_tree["applied"] = change.applied;
     output_tree["error"] = change.applied ?
-                             "The change is in effect but could not be saved, and will be undone on restart" :
+                             "The change is in effect, but the save failed and it may be undone on restart" :
                              "The change could not be saved, so it was not made";
   }
 
@@ -1856,39 +1856,26 @@ namespace confighttp {
       nlohmann::json input_tree = nlohmann::json::parse(ss.str());
       nlohmann::json output_tree;
       std::string uuid = input_tree.value("uuid", "");
-      nvhttp::client_change_t change {.applied = true};
 
+      std::optional<nvhttp::client_settings_t> settings;
       if (input_tree.contains("name")) {
-        std::string name = input_tree.value("name", "");
-        std::string display_mode = input_tree.value("display_mode", "");
-        bool enable_legacy_ordering = input_tree.value("enable_legacy_ordering", true);
-        bool allow_client_commands = input_tree.value("allow_client_commands", true);
-        bool always_use_virtual_display = input_tree.value("always_use_virtual_display", false);
-        auto do_cmds = nvhttp::extract_command_entries(input_tree, "do");
-        auto undo_cmds = nvhttp::extract_command_entries(input_tree, "undo");
-        auto perm = static_cast<crypto::PERM>(input_tree.value("perm", static_cast<uint32_t>(crypto::PERM::_no)) & static_cast<uint32_t>(crypto::PERM::_all));
-        change = nvhttp::update_device_info(
-          uuid,
-          name,
-          display_mode,
-          do_cmds,
-          undo_cmds,
-          perm,
-          enable_legacy_ordering,
-          allow_client_commands,
-          always_use_virtual_display
-        );
+        settings = nvhttp::client_settings_t {
+          .name = input_tree.value("name", ""),
+          .display_mode = input_tree.value("display_mode", ""),
+          .do_cmds = nvhttp::extract_command_entries(input_tree, "do"),
+          .undo_cmds = nvhttp::extract_command_entries(input_tree, "undo"),
+          .perm = static_cast<crypto::PERM>(input_tree.value("perm", static_cast<uint32_t>(crypto::PERM::_no)) & static_cast<uint32_t>(crypto::PERM::_all)),
+          .enable_legacy_ordering = input_tree.value("enable_legacy_ordering", true),
+          .allow_client_commands = input_tree.value("allow_client_commands", true),
+          .always_use_virtual_display = input_tree.value("always_use_virtual_display", false),
+        };
       }
-
-      // A disable is applied even when an edit in the same request had to be undone: it cuts the client off.
-      if (input_tree.contains("enabled") && (change.applied || !input_tree.value("enabled", true))) {
-        const bool enabled = input_tree.value("enabled", true);
-        const auto enable_change = nvhttp::set_client_enabled(uuid, enabled);
-        // A toggle alone reports its own outcome; with settings in the request, what happened to each step.
-        change = input_tree.contains("name") ? nvhttp::combine_client_changes(change, enabled, enable_change) : enable_change;
-
-        // set_client_enabled() stops a disabled client's streams, also when the change couldn't be saved.
+      std::optional<bool> enabled;
+      if (input_tree.contains("enabled")) {
+        enabled = input_tree.value("enabled", true);
       }
+      // One save for the whole request; a disable stops the client's streams even when the save fails.
+      const auto change = nvhttp::update_client(uuid, settings, enabled);
 
       report_client_change(output_tree, change);
       send_response(response, output_tree);
