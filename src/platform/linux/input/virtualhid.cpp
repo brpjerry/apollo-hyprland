@@ -12,6 +12,7 @@
 #include <map>
 #include <unistd.h>
 #include <memory>
+#include <optional>
 #include <utility>
 
 // platform includes
@@ -177,6 +178,26 @@ namespace platf {
     };
 
     /**
+     * @brief The tool a pen tablet has in proximity, from the last state it accepted.
+     * @param state Last state the device accepted (a new device's default state is a pen in proximity, which it
+     *              leaves harmlessly if asked to).
+     * @return LI_TOOL_TYPE_PEN or LI_TOOL_TYPE_ERASER, or nullopt when the tool left or is not one of those.
+     */
+    std::optional<std::uint8_t> device_pen_tool(const lvh::PenToolState &state) {
+      if (state.transition == lvh::PointerTransition::leave || state.transition == lvh::PointerTransition::cancel) {
+        return std::nullopt;
+      }
+      switch (state.tool) {
+        case lvh::PenToolType::pen:
+          return LI_TOOL_TYPE_PEN;
+        case lvh::PenToolType::eraser:
+          return LI_TOOL_TYPE_ERASER;
+        default:
+          return std::nullopt;
+      }
+    }
+
+    /**
      * @brief Log a failed libvirtualhid operation.
      */
     void log_failure(std::string_view operation, const lvh::OperationStatus &status) {
@@ -204,6 +225,32 @@ namespace platf {
         event.y = abs_input::libinput_fraction(event.y, abs_input::touch_axis_max_y);
       }
       return port;
+    }
+
+    /**
+     * @brief Take the device's pen tool out of proximity when the client has another tool over it.
+     * @details Done before an event's button changes, which libvirtualhid submits before the tool: they would
+     *          otherwise press a button on the old tool and again on the new one. This also covers a button-only event
+     *          after a swap the device refused.
+     * @param raw Client devices, with the client's pen state.
+     * @param retry_exit Also take the tool out when the client has none in proximity (a leave the device refused).
+     *                   Events that carry a tool leave it out: they bring a tool in, or leave themselves.
+     * @return false when the device refused to take the tool out; the event is dropped then.
+     */
+    bool leave_replaced_pen_tool(client_input_raw_t &raw, bool retry_exit) {
+      auto &pen = *raw.virtualhid.pen;
+      const auto device = pen.last_submitted_tool();
+      const auto device_tool = device_pen_tool(device);
+      if (!touch_pen::pen_tool_changes(device_tool, raw.pen_state) && !(retry_exit && touch_pen::pen_exit_pending(device_tool, raw.pen_state))) {
+        return true;
+      }
+      auto leave = device;
+      leave.transition = lvh::PointerTransition::leave;
+      if (const auto status = pen.place_tool(leave); !status.ok()) {
+        log_failure("take the libvirtualhid pen tool out of proximity"sv, status);
+        return false;
+      }
+      return true;
     }
 
     /**
@@ -398,6 +445,9 @@ namespace platf {
     }
 
     if (touch_pen::pen_buttons_only(pen)) {
+      if (!leave_replaced_pen_tool(raw, true)) {
+        return;
+      }
       const std::array buttons {
         std::pair {lvh::PenButton::primary, (pen.penButtons & LI_PEN_BUTTON_PRIMARY) != 0},
         std::pair {lvh::PenButton::secondary, (pen.penButtons & LI_PEN_BUTTON_SECONDARY) != 0},
@@ -417,7 +467,11 @@ namespace platf {
       return;
     }
 
+    // The client's tool is remembered even if this event is dropped, so a later event without a tool retries the swap.
     auto event = touch_pen::pen_event(pen, raw.pen_state);
+    if (!leave_replaced_pen_tool(raw, false)) {
+      return;
+    }
     const auto port = device_port(raw.pen_binder, touch_port, event);
     virtualhid::pen_update(context, port, event);
   }

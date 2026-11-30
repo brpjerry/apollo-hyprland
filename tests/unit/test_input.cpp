@@ -11,6 +11,7 @@
 #include <array>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <future>
@@ -1002,4 +1003,25 @@ TEST_F(InputGamepadSessionTest, RetargetsNativeTouchAndPenWithoutApplyingTheMoni
   send_packet(pen, SS_PEN_MAGIC);
   EXPECT_EQ(client.touch->submit_count(), touch_count);
   EXPECT_EQ(client.pen->submit_count(), pen_count);
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(InputContactAreaTest, ScalesTheAxesAlongTheirDirections) {
+  // Twice as many pixels per unit on X as on Y.
+  const std::pair<float, float> scalar {2.0F, 1.0F};
+  // Rotation is clockwise from vertical: at 0 the major axis is vertical (scaled by Y), the minor horizontal (X).
+  auto area = input::scale_client_contact_area({10.0F, 5.0F}, 0, scalar);
+  EXPECT_NEAR(area.first, 10.0F, 0.001F);
+  EXPECT_NEAR(area.second, 10.0F, 0.001F);
+  area = input::scale_client_contact_area({10.0F, 5.0F}, 90, scalar);
+  EXPECT_NEAR(area.first, 20.0F, 0.001F);
+  EXPECT_NEAR(area.second, 5.0F, 0.001F);
+  // An unknown minor axis is a round contact on the screen: as long as the scaled major axis.
+  area = input::scale_client_contact_area({10.0F, 0.0F}, 0, scalar);
+  EXPECT_NEAR(area.first, 10.0F, 0.001F);
+  EXPECT_NEAR(area.second, 10.0F, 0.001F);
+  // An unknown rotation scales both axes at 45 degrees.
+  area = input::scale_client_contact_area({10.0F, 5.0F}, LI_ROT_UNKNOWN, scalar);
+  EXPECT_NEAR(area.first, 10.0F * std::sqrt(2.5F), 0.001F);
+  EXPECT_NEAR(area.second, 5.0F * std::sqrt(2.5F), 0.001F);
 }

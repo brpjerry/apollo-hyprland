@@ -253,7 +253,8 @@ namespace input {
   /**
    * @brief Scale the ellipse axes according to the provided size.
    * @param val The major and minor axis pair.
-   * @param rotation The rotation value from the touch/pen event.
+   * @param rotation The rotation value from the touch/pen event: the major axis's direction in degrees clockwise from
+   *                 vertical, or LI_ROT_UNKNOWN. A missing minor axis (0) means a round contact.
    * @param scalar The scalar cartesian coordinate pair.
    * @return The major and minor axis pair.
    */
