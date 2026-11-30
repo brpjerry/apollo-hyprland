@@ -697,16 +697,20 @@ namespace wl {
 
       if (!pool.spec.shm) {
         egl_display = egl::make_display(display.get());
-        if (!egl_display) {
-          return -1;
+        auto ctx_opt = egl_display ? egl::make_ctx(egl_display.get()) : std::nullopt;
+        if (ctx_opt) {
+          ctx = std::move(*ctx_opt);
+        } else {
+          // dma-bufs can't be read back without EGL; shared memory needs none. No buffer exists yet, so pick again.
+          auto shm_spec = choose_buffer_spec(session.constraints, false, interface.shm_interface != nullptr);
+          if (!shm_spec) {
+            BOOST_LOG(error) << "EGL can't read dma-bufs back and the compositor offers no usable shared memory"sv;
+            return -1;
+          }
+          egl_display.reset();
+          pool.configure(*shm_spec);
+          BOOST_LOG(info) << "Using shared memory for ext capture: EGL can't read dma-bufs back"sv;
         }
-
-        auto ctx_opt = egl::make_ctx(egl_display.get());
-        if (!ctx_opt) {
-          return -1;
-        }
-
-        ctx = std::move(*ctx_opt);
       }
 
       return 0;
