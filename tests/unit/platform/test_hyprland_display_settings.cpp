@@ -133,11 +133,11 @@ TEST(HyprlandDisplaySettingsTest, StoreKeepsTheOldFileWhenTheWriteFails) {
 
 // Bugs caught: 0, False positives: 0
 TEST(HyprlandDisplaySettingsTest, StoreThatCannotBeReadLoadsNothingAndSavesNothing) {
-  // A directory in the file's place makes the read itself fail (not just the parse): that must not throw out of
-  // create().
+  // A symlink to a directory in the file's place makes the read itself fail (not just the parse); it must not throw
+  // out of create(), and a save, which could replace the symlink, must not drop entries it could not read.
   hyprland_fakes::temp_dir_t tmp;
   const auto file = tmp.path() / "vdisplay_settings.json";
-  std::filesystem::create_directories(file);
+  std::filesystem::create_directory_symlink(tmp.path(), file);
   display_settings_store_t store {file};
   display_settings_t settings;
   EXPECT_NO_THROW(settings = store.load("APOLLO-1a2b3c4d"));
@@ -147,6 +147,7 @@ TEST(HyprlandDisplaySettingsTest, StoreThatCannotBeReadLoadsNothingAndSavesNothi
   bool saved = true;
   EXPECT_NO_THROW(saved = store.save("APOLLO-1a2b3c4d", a));
   EXPECT_FALSE(saved);
+  EXPECT_TRUE(std::filesystem::is_symlink(file));
 }
 
 // Bugs caught: 0, False positives: 0

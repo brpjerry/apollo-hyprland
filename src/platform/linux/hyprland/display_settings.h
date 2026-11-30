@@ -83,7 +83,9 @@ namespace hyprland {
     const std::filesystem::path &path() const;
 
   private:
-    std::map<std::string, nlohmann::json> read_all() const;
+    /// Every output's entry. Empty for a missing or malformed file; nullopt if the file could not be read, so a save
+    /// does not replace it with only what it knows.
+    std::optional<std::map<std::string, nlohmann::json>> read_all() const;
 
     std::filesystem::path path_;
   };

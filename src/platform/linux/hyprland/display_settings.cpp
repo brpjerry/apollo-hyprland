@@ -140,13 +140,19 @@ namespace hyprland {
     return path_;
   }
 
-  std::map<std::string, nlohmann::json> display_settings_store_t::read_all() const {
+  std::optional<std::map<std::string, nlohmann::json>> display_settings_store_t::read_all() const {
     std::map<std::string, nlohmann::json> result;
     if (path_.empty()) {
       return result;
     }
     std::ifstream in {path_};
     if (!in) {
+      // Not there yet is normal; there but not readable is not.
+      std::error_code ec;
+      if (std::filesystem::exists(path_, ec) || ec) {
+        BOOST_LOG(warning) << "Hyprland virtual display: cannot open settings file "sv << path_.string();
+        return std::nullopt;
+      }
       return result;
     }
     nlohmann::json json;
@@ -156,7 +162,7 @@ namespace hyprland {
       json = nlohmann::json::parse(in, nullptr, false);
     } catch (const std::exception &e) {
       BOOST_LOG(warning) << "Hyprland virtual display: cannot read settings file "sv << path_.string() << ": "sv << e.what();
-      return result;
+      return std::nullopt;
     }
     if (json.is_discarded() || !json.is_object()) {
       BOOST_LOG(warning) << "Hyprland virtual display: ignoring unreadable settings file "sv << path_.string();
@@ -173,16 +179,24 @@ namespace hyprland {
   }
 
   display_settings_t display_settings_store_t::load(const std::string &output) const {
-    auto all = read_all();
-    auto it = all.find(output);
-    return it == all.end() ? display_settings_t {} : settings_from_json(it->second);
+    const auto all = read_all();
+    if (!all) {
+      return {};
+    }
+    auto it = all->find(output);
+    return it == all->end() ? display_settings_t {} : settings_from_json(it->second);
   }
 
   bool display_settings_store_t::save(const std::string &output, const display_settings_t &settings) const {
     if (path_.empty()) {
       return false;
     }
-    auto all = read_all();
+    auto entries = read_all();
+    if (!entries) {
+      // Writing now would drop every other output's settings.
+      return false;
+    }
+    auto &all = *entries;
     if (settings.empty()) {
       all.erase(output);
     } else {
