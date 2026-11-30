@@ -6,6 +6,7 @@
 
 // standard includes
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -13,12 +14,111 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
+
+#ifdef SUNSHINE_BUILD_DRM
+  // lib includes
+  #include <xf86drmMode.h>
+#endif
 
 // local includes
 #include "display_geometry.h"
 
 namespace platf::kms {
+#ifdef SUNSHINE_BUILD_DRM
+  /**
+   * @brief The DRM connector type a compositor output name starts with (the part before its last dash).
+   *
+   * The spellings come from libdrm (drmModeGetConnectorTypeName), Weston and Mutter. `Unknown` and `Unknown<number>`
+   * (a raw type value) are connector types too; any other name, such as a virtual display's, is not.
+   *
+   * @param name Type part of the output name, e.g. `HDMI-A` of `HDMI-A-1`.
+   * @return The connector type, or no value when the name isn't a connector type.
+   */
+  inline std::optional<std::uint32_t> connector_type_from_name(const std::string_view name) {
+    static constexpr auto types = std::to_array<std::pair<std::string_view, std::uint32_t>>({
+      {"VGA", DRM_MODE_CONNECTOR_VGA},
+      {"DVII", DRM_MODE_CONNECTOR_DVII},
+      {"DVI-I", DRM_MODE_CONNECTOR_DVII},
+      {"DVID", DRM_MODE_CONNECTOR_DVID},
+      {"DVI-D", DRM_MODE_CONNECTOR_DVID},
+      {"DVIA", DRM_MODE_CONNECTOR_DVIA},
+      {"DVI-A", DRM_MODE_CONNECTOR_DVIA},
+      {"Composite", DRM_MODE_CONNECTOR_Composite},
+      {"SVIDEO", DRM_MODE_CONNECTOR_SVIDEO},
+      {"S-Video", DRM_MODE_CONNECTOR_SVIDEO},
+      {"LVDS", DRM_MODE_CONNECTOR_LVDS},
+      {"Component", DRM_MODE_CONNECTOR_Component},
+      {"9PinDIN", DRM_MODE_CONNECTOR_9PinDIN},
+      {"DIN", DRM_MODE_CONNECTOR_9PinDIN},
+      {"DisplayPort", DRM_MODE_CONNECTOR_DisplayPort},
+      {"DP", DRM_MODE_CONNECTOR_DisplayPort},
+      {"HDMIA", DRM_MODE_CONNECTOR_HDMIA},
+      {"HDMI-A", DRM_MODE_CONNECTOR_HDMIA},
+      {"HDMI", DRM_MODE_CONNECTOR_HDMIA},
+      {"HDMIB", DRM_MODE_CONNECTOR_HDMIB},
+      {"HDMI-B", DRM_MODE_CONNECTOR_HDMIB},
+      {"TV", DRM_MODE_CONNECTOR_TV},
+      {"eDP", DRM_MODE_CONNECTOR_eDP},
+      {"Meta", DRM_MODE_CONNECTOR_VIRTUAL},  // GNOME Shell (Mutter) virtual monitor
+      {"VIRTUAL", DRM_MODE_CONNECTOR_VIRTUAL},
+      {"Virtual", DRM_MODE_CONNECTOR_VIRTUAL},
+      {"DSI", DRM_MODE_CONNECTOR_DSI},
+      {"DPI", DRM_MODE_CONNECTOR_DPI},
+      {"WRITEBACK", DRM_MODE_CONNECTOR_WRITEBACK},
+      {"Writeback", DRM_MODE_CONNECTOR_WRITEBACK},
+      {"SPI", DRM_MODE_CONNECTOR_SPI},
+#ifdef DRM_MODE_CONNECTOR_USB
+      {"USB", DRM_MODE_CONNECTOR_USB},
+#endif
+      {"Unknown", DRM_MODE_CONNECTOR_Unknown},
+    });
+    for (const auto &[type_name, type] : types) {
+      if (name == type_name) {
+        return type;
+      }
+    }
+
+    // "Unknown" followed by the raw type value, all of it digits.
+    constexpr auto unknown = std::string_view {"Unknown"};
+    if (name.starts_with(unknown) && name.size() > unknown.size()) {
+      const auto digits = name.substr(unknown.size());
+      std::uint32_t type;
+      const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), type);
+      if (error == std::errc {} && end == digits.data() + digits.size()) {
+        return type;
+      }
+    }
+    return std::nullopt;
+  }
+
+  /**
+   * @brief Connector type and index of a compositor output name such as `HDMI-A-2` (index 2 of type HDMI-A).
+   *
+   * A name without a dash is index 1 of its type. After the last dash there must be a number; an index of 0 counts
+   * as 1, as DRM numbers connectors from 1.
+   *
+   * @param name Compositor output name.
+   * @return Type and index, or no value when the name isn't a connector name.
+   */
+  inline std::optional<std::pair<std::uint32_t, std::uint32_t>> connector_from_name(const std::string_view name) {
+    const auto dash = name.find_last_of('-');
+    if (dash == std::string_view::npos) {
+      const auto type = connector_type_from_name(name);
+      return type ? std::optional {std::pair {*type, std::uint32_t {1}}} : std::nullopt;
+    }
+    const auto digits = name.substr(dash + 1);
+    std::uint32_t index;
+    const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), index);
+    if (digits.empty() || error != std::errc {} || end != digits.data() + digits.size()) {
+      return std::nullopt;
+    }
+    const auto type = connector_type_from_name(name.substr(0, dash));
+    return type ? std::optional {std::pair {*type, std::max<std::uint32_t>(index, 1)}} : std::nullopt;
+  }
+#endif
+
   /**
    * @brief Connector identity and geometry for one KMS monitor.
    */
@@ -45,6 +145,19 @@ namespace platf::kms {
     std::size_t card_index;  ///< Index into this enumeration's card descriptors.
     std::uint32_t plane_id;  ///< ID of the DRM plane that was scanning out this output.
     std::uint32_t crtc_id;  ///< CRTC the plane was attached to during enumeration.
+
+    /**
+     * @brief Whether a name given to this output is a guess rather than its DRM connector name.
+     *
+     * The KMS backend matches compositor output names to DRM connectors by connector type and index, so a connector
+     * can carry a compositor's alias for it (`HDMI-1` for the DRM connector `HDMI-A-1`) rather than its own name.
+     *
+     * @param reported Name the capture reports for this output.
+     * @return `true` when the name differs from the DRM connector name.
+     */
+    bool name_inferred(std::string_view reported) const {
+      return reported != name;
+    }
   };
 
   /**

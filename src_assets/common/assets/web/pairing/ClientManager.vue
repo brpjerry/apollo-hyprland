@@ -3,10 +3,16 @@
     <div class="card-body">
       <div class="d-flex justify-content-between align-items-center mb-3 gap-2">
         <h2 id="unpair" class="mb-0">{{ $t('pin.device_management') }}</h2>
-        <button type="button" class="btn btn-danger" :disabled="unpairAllPressed || clients.length === 0" @click="unpairAll">
-          <trash-2 :size="18" class="icon"></trash-2>
-          {{ $t('pin.unpair_all') }}
-        </button>
+        <div class="d-flex gap-2">
+          <!-- Saves the removals that are in effect but not saved; unpairs nothing else. -->
+          <button v-if="unpairPending" type="button" class="btn btn-warning" id="retry-unpairs" :disabled="unpairAllPressed" @click="retryUnpairs">
+            {{ $t('pin.retry_unpair_save') }}
+          </button>
+          <button type="button" class="btn btn-danger" :disabled="unpairAllPressed || clients.length === 0" @click="unpairAll">
+            <trash-2 :size="18" class="icon"></trash-2>
+            {{ $t('pin.unpair_all') }}
+          </button>
+        </div>
       </div>
       <p class="mb-0">{{ $t('pin.device_management_desc') }}</p>
       <p class="mb-0">
@@ -30,6 +36,10 @@
       <!-- The server's reason when a change could not be saved, e.g. a revocation that is in effect but not persisted. -->
       <div class="alert alert-danger mt-3" v-if="actionError">
         {{ actionError }}
+      </div>
+      <!-- The list shown may be out of date: its latest refresh failed. -->
+      <div class="alert alert-warning mt-3" v-if="listRefreshFailed">
+        {{ $t('pin.client_list_refresh_failed') }}
       </div>
     </div>
     <ul class="list-group list-group-flush" v-if="clients.length > 0">
@@ -60,7 +70,7 @@
           <button type="button" class="btn btn-primary" :title="$t('pin.edit_client')" @click="editClient(client)">
             <pencil :size="18" class="icon"></pencil>
           </button>
-          <button type="button" class="btn btn-danger" :title="$t('pin.unpair_client')" @click="unpairSingle(client)">
+          <button type="button" class="btn btn-danger" :title="$t('pin.unpair_client')" :disabled="unpairAllPressed" @click="unpairSingle(client)">
             <trash-2 :size="18" class="icon"></trash-2>
           </button>
         </div>
@@ -94,6 +104,14 @@
         showUnpairMessage: false,
         unpairAllPressed: false,
         unpairAllStatus: null,
+        // A client was unpaired but the state file couldn't be saved, so it would be paired again after a restart. The
+        // page then offers a retry of that save (which unpairs nothing else). The client list says so
+        // (`unpair_pending`), so this survives a reload of the page.
+        unpairPending: false,
+        // Bumped by each list request and each local change to the list: only the latest request may replace it.
+        listGeneration: 0,
+        // The latest list request failed, so the list shown may be stale (e.g. still showing an unpaired client).
+        listRefreshFailed: false,
       }
     },
     created() {
@@ -109,22 +127,35 @@
       /**
        * @brief Reload the paired clients.
        *
-       * An open editor keeps its changes unless its client is gone. A failed request keeps the last list.
+       * An open editor keeps its changes unless its client is gone. A failed request keeps the last list, and so
+       * does a response that a later request or a local change has overtaken: an older snapshot (the disconnect
+       * timer's, say) must not bring back permissions a save just took away.
        *
        * @return {Promise<void>} Completion of the request.
        */
       async refreshClients() {
+        const generation = ++this.listGeneration
         try {
           const response = await apiFetch('./api/clients/list')
           const body = await response.json()
+          if (generation !== this.listGeneration) {
+            return
+          }
           this.platform = body.platform ?? this.platform
-          if (body.status && Array.isArray(body.named_certs)) {
+          this.listRefreshFailed = !body.status || !Array.isArray(body.named_certs)
+          if (!this.listRefreshFailed) {
             this.clients = sortClients(body.named_certs.map(normalizeClient))
+            // The server knows about an unsaved unpair even after this page was reloaded.
+            this.unpairPending = body.unpair_pending ?? this.unpairPending
             if (this.draft && !this.clients.some(client => client.uuid === this.draft.uuid)) {
               this.draft = null
             }
           }
         } catch (e) {
+          // Only the latest request decides what the list shows, so only its failure makes the list stale.
+          if (generation === this.listGeneration) {
+            this.listRefreshFailed = true
+          }
           console.error('Failed to load paired clients', e)
         }
       },
@@ -146,9 +177,26 @@
         this.saving = true
         this.saveError = ''
         try {
-          const response = await apiFetch('./api/clients/update', jsonRequest(buildClientUpdate(draft)))
+          const update = buildClientUpdate(draft)
+          const response = await apiFetch('./api/clients/update', jsonRequest(update))
           const body = await response.json()
+          if (body.status || body.applied) {
+            // The server has these settings now (the editor sends no enable change, so `applied` is about them).
+            // Applied to the row here too: when the refresh below fails, the next edit must not start from, and
+            // send back, permissions or commands the server already took away.
+            const client = this.clients.find(client => client.uuid === update.uuid)
+            if (client) {
+              Object.assign(client, update)
+            }
+            // A list request already in flight was answered before this change.
+            this.listGeneration++
+          }
           if (!body.status) {
+            if (body.applied) {
+              // A revocation took effect although it couldn't be saved: reconcile the list with the server too
+              // (connection state, other changes). The open draft is kept.
+              await this.refreshClients()
+            }
             throw new Error(body.error || body.message || `HTTP ${response.status}`)
           }
           if (this.draft === draft) {
@@ -163,13 +211,6 @@
         await this.refreshClients()
       },
       /**
-       * @brief Enable or disable a client (Sunshine's switch). Disabling ends its stream.
-       *
-       * @param {object} client Client to change.
-       * @param {boolean} enabled New state.
-       * @return {Promise<void>} Completion of the update and refresh.
-       */
-      /**
        * @brief Show the server's error for a client change that could not be saved.
        *
        * A revocation that could not be saved stays in effect until restart (`applied: true`); a grant is not made.
@@ -177,16 +218,39 @@
        * @param {object} body Response body of a client change.
        */
       noteActionError(body) {
-        if (body && body.status !== true && body.error) {
-          this.actionError = body.error
+        if (body?.status !== true) {
+          // Without a reason (an older server, a proxy's page, or no answer at all), still say the change failed.
+          this.actionError = body?.error || this.$t('pin.client_change_failed')
         }
       },
+      /**
+       * @brief Follow the outcome of an unpair: an unpair in effect but not saved offers the retry, a saved one ends it.
+       *
+       * The client list reports the same (`unpair_pending`); this covers a list request that fails afterwards.
+       *
+       * @param {object} body Response body of an unpair or of its retry.
+       */
+      noteUnpairOutcome(body) {
+        if (body?.status === true) {
+          this.unpairPending = false
+        } else if (body?.applied === true) {
+          this.unpairPending = true
+        }
+      },
+      /**
+       * @brief Enable or disable a client (Sunshine's switch). Disabling ends its stream.
+       *
+       * @param {object} client Client to change.
+       * @param {boolean} enabled New state.
+       * @return {Promise<void>} Completion of the update and refresh.
+       */
       async toggleClient(client, enabled) {
         this.actionError = ''
         try {
           const response = await apiFetch('./api/clients/update', jsonRequest({ uuid: client.uuid, enabled }))
           this.noteActionError(await response.json())
         } catch (e) {
+          this.noteActionError(null)
           console.error('Failed to change the client state', e)
         }
         await this.refreshClients()
@@ -202,15 +266,54 @@
         clearTimeout(this.disconnectTimer)
         this.disconnectTimer = setTimeout(() => this.refreshClients(), 1000)
       },
+      /**
+       * @brief Unpair one client. One removal at a time: an older answer must not clear the pending flag that a newer,
+       * unsaved removal set.
+       *
+       * @param {object} client Client to unpair.
+       * @return {Promise<void>} Completion of the request and refresh.
+       */
       async unpairSingle(client) {
+        if (this.unpairAllPressed) {
+          return
+        }
+        this.unpairAllPressed = true
         this.actionError = ''
         try {
           const response = await apiFetch('./api/clients/unpair', jsonRequest({ uuid: client.uuid }))
           const body = await response.json()
           this.showUnpairMessage = body.status === true
           this.noteActionError(body)
+          this.noteUnpairOutcome(body)
         } catch (e) {
+          this.showUnpairMessage = false
+          this.noteActionError(null)
           console.error('Failed to unpair the client', e)
+        } finally {
+          this.unpairAllPressed = false
+        }
+        await this.refreshClients()
+      },
+      /**
+       * @brief Retry saving the removal of clients unpaired while the state file couldn't be saved.
+       *
+       * @return {Promise<void>} Completion of the request and refresh.
+       */
+      async retryUnpairs() {
+        // The retry reports its own outcome; an earlier Unpair All banner no longer applies.
+        this.unpairAllStatus = null
+        this.actionError = ''
+        this.unpairAllPressed = true
+        try {
+          const response = await apiFetch('./api/clients/retry-unpairs', jsonRequest())
+          const body = await response.json()
+          this.noteActionError(body)
+          this.noteUnpairOutcome(body)
+        } catch (e) {
+          this.noteActionError(null)
+          console.error('Failed to retry saving the unpaired clients', e)
+        } finally {
+          this.unpairAllPressed = false
         }
         await this.refreshClients()
       },
@@ -221,6 +324,7 @@
           const response = await apiFetch('./api/clients/unpair-all', jsonRequest())
           const body = await response.json()
           this.unpairAllStatus = body.status === true
+          this.noteUnpairOutcome(body)
           this.noteActionError(body)
         } catch (e) {
           this.unpairAllStatus = false

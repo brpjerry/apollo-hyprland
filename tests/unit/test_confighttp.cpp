@@ -346,7 +346,11 @@ protected:
     server->resource["^/pairing-test$"]["GET"] = confighttp::getPendingPairings;
     server->resource["^/pairing-test$"]["POST"] = confighttp::savePin;
     server->resource["^/portal-token-reset-test$"]["POST"] = confighttp::resetPortalToken;
+    server->resource["^/api/apps$"]["GET"] = confighttp::getApps;
     server->resource["^/api/apps$"]["POST"] = confighttp::saveApp;
+    server->resource["^/api/apps/reorder$"]["POST"] = confighttp::reorderApps;
+    server->resource["^/api/clients/update$"]["POST"] = confighttp::updateClient;
+    server->resource["^/api/clients/retry-unpairs$"]["POST"] = confighttp::retryUnpairs;
     server->resource["^/password-test$"]["POST"] = confighttp::savePassword;
     server->resource["^/login-test$"]["POST"] = confighttp::login;
     server->resource["^/logout-test$"]["POST"] = confighttp::logout;
@@ -2420,6 +2424,167 @@ TEST_F(ConfigHttpTest, LoginRedirectKeepsTheQuery) {
   const auto location = response->header.find("Location");
   ASSERT_NE(location, response->header.end());
   EXPECT_EQ(location->second, "/login?redir=%2Fpage-test%3Ftab%3Dotp");
+}
+
+// Bugs caught: 0, False positives: 0
+TEST_F(ConfigHttpTest, GetAppsSendsCommandElevationAsTheAppListReadsIt) {
+  // The editor saves what it was sent: a 1 or "1" it saw as false would drop the elevation on an unrelated save.
+  using json = nlohmann::json;
+  ScopedSaveAppAppsFile apps_file("get_apps_elevation");
+  const auto commands = json::array({json {{"do", "a"}, {"elevated", 1}}, json {{"do", "b"}, {"elevated", "1"}}, json {{"do", "c"}, {"elevated", 2}}, json {{"do", "d"}, {"elevated", "true"}}, json {{"do", "e"}}});
+  {
+    std::ofstream file(config::stream.file_apps);
+    file << json {{"version", 2}, {"env", json::object()}, {"apps", json::array({json {{"name", "A"}, {"prep-cmd", commands}, {"state-cmd", commands}}})}}.dump();
+  }
+  SimpleWeb::CaseInsensitiveMultimap headers;
+  headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
+  const auto response = client->request("GET", "/api/apps", "", headers);
+  ASSERT_EQ(response->status_code, "200 OK");
+  const auto app = json::parse(response->content.string()).at("apps").at(0);
+  for (const auto *key : {"prep-cmd", "state-cmd"}) {
+    SCOPED_TRACE(key);
+    const auto &sent = app.at(key);
+    ASSERT_EQ(sent.size(), 5U);
+    EXPECT_EQ(sent.at(0).at("elevated"), true);
+    EXPECT_EQ(sent.at(1).at("elevated"), true);
+    EXPECT_EQ(sent.at(2).at("elevated"), false);
+    EXPECT_EQ(sent.at(3).at("elevated"), true);
+    EXPECT_FALSE(sent.at(4).contains("elevated"));
+  }
+}
+
+// Bugs caught: 0, False positives: 0
+TEST_F(ConfigHttpTest, ReorderSaysWhetherEveryAppIsAtItsSubmittedPosition) {
+  // The Web UI requests covers by position; a UUID another admin removed moves every later app up.
+  using json = nlohmann::json;
+  ScopedSaveAppAppsFile apps_file("reorder_matched");
+  const auto write_apps = [] {
+    std::ofstream file(config::stream.file_apps);
+    file << json {{"version", 2}, {"env", json::object()}, {"apps", json::array({json {{"name", "A"}, {"uuid", "a"}}, json {{"name", "B"}, {"uuid", "b"}}})}}.dump();
+  };
+  const auto reorder = [this](const json &order) {
+    const auto response = client->request("POST", "/api/apps/reorder", json {{"order", order}}.dump(), authenticated_json_headers());
+    EXPECT_EQ(response->status_code, "200 OK");
+    return json::parse(response->content.string());
+  };
+
+  write_apps();
+  EXPECT_EQ(reorder(json::array({"b", "a"})).at("order_matched"), true);
+  write_apps();
+  const auto partly = reorder(json::array({"b", "gone", "a"}));
+  EXPECT_EQ(partly.at("order_matched"), false);
+  // The apps the server still has, for a Web UI that can't reload the list.
+  EXPECT_EQ(partly.at("matched_uuids"), json::array({"b", "a"}));
+  std::ifstream file(config::stream.file_apps);
+  const auto saved = json::parse(file).at("apps");
+  EXPECT_EQ(saved.at(0).at("uuid"), "b");
+  EXPECT_EQ(saved.at(1).at("uuid"), "a");
+}
+
+// Bugs caught: 0, False positives: 0
+TEST_F(ConfigHttpTest, AToggleOfAnUnknownClientReportsNoSettingsChange) {
+  // The pairing page's switch sends only the UUID and the state: nothing about a settings edit belongs in the answer.
+  using json = nlohmann::json;
+  const auto response = client->request("POST", "/api/clients/update", json {{"uuid", "00000000-0000-4000-8000-000000000000"}, {"enabled", true}}.dump(), authenticated_json_headers());
+  ASSERT_EQ(response->status_code, "200 OK");
+  const auto body = json::parse(response->content.string());
+  EXPECT_EQ(body.at("status"), false);
+  EXPECT_FALSE(body.value("applied", false));
+  EXPECT_EQ(body.at("error"), "Paired client not found");
+}
+
+// The UUID is required: an update without one is a malformed request, not an empty update that succeeded.
+// Bugs caught: 0, False positives: 0
+TEST_F(ConfigHttpTest, AClientUpdateNeedsAUuid) {
+  using json = nlohmann::json;
+  for (const json &body : {json::object(), json {{"uuid", ""}}, json {{"uuid", ""}, {"enabled", false}}}) {
+    SCOPED_TRACE(body.dump());
+    const auto response = client->request("POST", "/api/clients/update", body.dump(), authenticated_json_headers());
+    EXPECT_EQ(response->status_code, "400 Bad Request");
+  }
+  // With a UUID, an update that requests nothing succeeds.
+  const auto response = client->request("POST", "/api/clients/update", json {{"uuid", "00000000-0000-4000-8000-000000000000"}}.dump(), authenticated_json_headers());
+  ASSERT_EQ(response->status_code, "200 OK");
+  EXPECT_EQ(json::parse(response->content.string()).at("status"), true);
+}
+
+// A client stored without a UUID (a hand-edited or older state file) must stay manageable: the API rejects an
+// empty UUID, so loading gives it one.
+// Bugs caught: 0, False positives: 1
+TEST_F(ConfigHttpTest, AClientStoredWithoutAUuidGetsOneAndCanBeDisabled) {
+  using json = nlohmann::json;
+  const auto state_file = std::filesystem::path {SUNSHINE_TEST_BIN_DIR} / "confighttp_empty_uuid_state.json";
+
+  /**
+   * @brief Put back the state file setting, the clients and the host identity (which loading the state sets).
+   */
+  struct restore_t {
+    std::filesystem::path state_file;  ///< Test state file to remove.
+    std::string file_state = config::nvhttp.file_state;  ///< State file setting to restore.
+    bool fresh_state = config::sunshine.flags[config::flag::FRESH_STATE];  ///< Fresh-state flag to restore.
+    uuid_util::uuid_t host_uuid = http::uuid;  ///< Host UUID to restore.
+    std::string unique_id = http::unique_id;  ///< Host unique ID to restore.
+
+    /**
+     * @brief Restore everything the test changed.
+     */
+    ~restore_t() {
+      nvhttp::test_support::reset_client_state();
+      std::error_code ignored;
+      std::filesystem::remove(state_file, ignored);
+      config::nvhttp.file_state = file_state;
+      config::sunshine.flags[config::flag::FRESH_STATE] = fresh_state;
+      http::uuid = host_uuid;
+      http::unique_id = unique_id;
+    }
+  } restore {state_file};
+
+  config::nvhttp.file_state = state_file.string();
+  config::sunshine.flags[config::flag::FRESH_STATE] = false;
+  const auto credentials = crypto::gen_creds("Sunshine Unnamed Client", 2048);
+  const auto other_credentials = crypto::gen_creds("Sunshine Work Client", 2048);
+  const auto perm = static_cast<std::uint32_t>(crypto::PERM::_default);
+  {
+    std::ofstream out(state_file);
+    out << json {
+      {"root",
+       {{"uniqueid", "0123abcd-0000-4000-8000-000000000001"},
+        {"named_devices",
+         json::array({
+           json {{"name", "Old phone"}, {"cert", credentials.x509}, {"uuid", ""}, {"perm", perm}},
+           json {{"name", "Phone (work)"}, {"cert", other_credentials.x509}, {"uuid", "0123abcd-0000-4000-8000-000000000002"}, {"perm", perm}},
+         })}}}
+    }.dump();
+  }
+  nvhttp::test_support::reset_client_state();
+  nvhttp::test_support::reload_client_state();
+
+  const auto clients = nvhttp::get_all_clients();
+  ASSERT_EQ(clients.size(), 2U);
+  const auto uuid = clients.at(0).at("uuid").get<std::string>();
+  EXPECT_FALSE(uuid.empty());
+  EXPECT_EQ(clients.at(0).at("name"), "Old phone");
+  EXPECT_EQ(clients.at(0).at("perm"), perm);
+  EXPECT_EQ(nvhttp::get_cert_by_uuid(uuid), credentials.x509);
+  {
+    // The new UUID is saved, so it stays the same across restarts, and that save keeps the other client's name.
+    std::ifstream in(state_file);
+    const auto stored = json::parse(in).at("root").at("named_devices");
+    EXPECT_EQ(stored.at(0).at("uuid"), uuid);
+    EXPECT_EQ(stored.at(1).at("name"), "Phone (work)");
+  }
+
+  const auto response = client->request("POST", "/api/clients/update", json {{"uuid", uuid}, {"enabled", false}}.dump(), authenticated_json_headers());
+  ASSERT_EQ(response->status_code, "200 OK");
+  EXPECT_EQ(json::parse(response->content.string()).at("status"), true);
+  EXPECT_EQ(nvhttp::get_all_clients().at(0).at("enabled"), false);
+}
+
+// Bugs caught: 0, False positives: 0
+TEST_F(ConfigHttpTest, RetryingUnpairsWithNothingPendingSucceeds) {
+  const auto response = client->request("POST", "/api/clients/retry-unpairs", "{}", authenticated_json_headers());
+  ASSERT_EQ(response->status_code, "200 OK");
+  EXPECT_EQ(nlohmann::json::parse(response->content.string()).at("status"), true);
 }
 
 // Bugs caught: 0, False positives: 0

@@ -644,12 +644,21 @@ namespace confighttp {
    */
   void report_client_change(nlohmann::json &output_tree, const nvhttp::client_change_t &change) {
     output_tree["status"] = static_cast<bool>(change);
+    if (!change.partly.empty()) {
+      output_tree["applied"] = change.applied;
+      output_tree["error"] = change.partly;
+      return;
+    }
     if (change.saved) {
+      if (!change.applied) {
+        // Nothing to save because there was nothing to change: the client is gone (another admin unpaired it).
+        output_tree["error"] = "Paired client not found";
+      }
       return;
     }
     output_tree["applied"] = change.applied;
     output_tree["error"] = change.applied ?
-                             "The change is in effect but could not be saved, and will be undone on restart" :
+                             "The change is in effect, but the save failed and it may be undone on restart" :
                              "The change could not be saved, so it was not made";
   }
 
@@ -1256,10 +1265,14 @@ namespace confighttp {
             app[key] = std::stoi(app[key].get<std::string>());
           }
         }
-        if (app.contains("prep-cmd")) {
-          for (auto &prep : app["prep-cmd"]) {
-            if (prep.contains("elevated") && prep["elevated"].is_string()) {
-              prep["elevated"] = prep["elevated"] == "true";
+        // The editor gets each command's elevation as the app list reader sees it, so saving an unrelated change
+        // keeps it.
+        for (const auto *key : {"prep-cmd", "state-cmd"}) {
+          if (const auto commands = app.find(key); commands != app.end() && commands->is_array()) {
+            for (auto &command : *commands) {
+              if (command.is_object() && command.contains("elevated")) {
+                command["elevated"] = proc::command_elevated(command);
+              }
             }
           }
         }
@@ -1520,6 +1533,8 @@ namespace confighttp {
    * @brief Reorder applications.
    * @param response The HTTP response object.
    * @param request The HTTP request object.
+   * The response's `order_matched` says whether every UUID of `order` was found, so each app is at its position in
+   * `order`.
    *
    * @api_examples{/api/apps/reorder|:| POST|:| {"order": ["aaaa-bbbb", "cccc-dddd"]}}
    */
@@ -1610,6 +1625,19 @@ namespace confighttp {
           // among the currently available (unmoved) app objects.
           // Per instruction "If the uuid is missing from the original json file, omit it."
           BOOST_LOG(debug) << "ReorderApps: UUID '" << target_uuid << "' from 'order' array not found in available apps list or its matching app was already processed. Omitting.";
+        }
+      }
+
+      // Whether each app is now at its position in the submitted order: the Web UI requests covers by position, and
+      // an omitted UUID (an app another admin removed) moves every later app up.
+      const bool order_matched = reordered_apps_list.size() == order_uuids_json.size();
+      output_tree["order_matched"] = order_matched;
+      if (!order_matched) {
+        // The apps the server still has, so a Web UI that can't reload the list can drop the others: saving one of
+        // them would create it again.
+        auto &matched = output_tree["matched_uuids"] = nlohmann::json::array();
+        for (const auto &app : reordered_apps_list) {
+          matched.push_back(app.at("uuid"));
         }
       }
 
@@ -1776,10 +1804,13 @@ namespace confighttp {
 
     print_req(request);
 
-    const nlohmann::json named_certs = nvhttp::get_all_clients();
+    bool unpair_pending = false;
+    const nlohmann::json named_certs = nvhttp::get_all_clients(&unpair_pending);
 
     nlohmann::json output_tree;
     output_tree["named_certs"] = named_certs;
+    // A client unpaired while the state file couldn't be saved comes back on restart: the Web UI offers a retry.
+    output_tree["unpair_pending"] = unpair_pending;
     output_tree["platform"] = SUNSHINE_PLATFORM;
     output_tree["status"] = true;
     send_response(response, output_tree);
@@ -1824,40 +1855,31 @@ namespace confighttp {
     try {
       nlohmann::json input_tree = nlohmann::json::parse(ss.str());
       nlohmann::json output_tree;
-      std::string uuid = input_tree.value("uuid", "");
-      nvhttp::client_change_t change {.applied = true};
+      const std::string uuid = input_tree.value("uuid", "");
+      if (uuid.empty()) {
+        bad_request(response, "A nonempty uuid is required");
+        return;
+      }
 
+      std::optional<nvhttp::client_settings_t> settings;
       if (input_tree.contains("name")) {
-        std::string name = input_tree.value("name", "");
-        std::string display_mode = input_tree.value("display_mode", "");
-        bool enable_legacy_ordering = input_tree.value("enable_legacy_ordering", true);
-        bool allow_client_commands = input_tree.value("allow_client_commands", true);
-        bool always_use_virtual_display = input_tree.value("always_use_virtual_display", false);
-        auto do_cmds = nvhttp::extract_command_entries(input_tree, "do");
-        auto undo_cmds = nvhttp::extract_command_entries(input_tree, "undo");
-        auto perm = static_cast<crypto::PERM>(input_tree.value("perm", static_cast<uint32_t>(crypto::PERM::_no)) & static_cast<uint32_t>(crypto::PERM::_all));
-        change = nvhttp::update_device_info(
-          uuid,
-          name,
-          display_mode,
-          do_cmds,
-          undo_cmds,
-          perm,
-          enable_legacy_ordering,
-          allow_client_commands,
-          always_use_virtual_display
-        );
+        settings = nvhttp::client_settings_t {
+          .name = input_tree.value("name", ""),
+          .display_mode = input_tree.value("display_mode", ""),
+          .do_cmds = nvhttp::extract_command_entries(input_tree, "do"),
+          .undo_cmds = nvhttp::extract_command_entries(input_tree, "undo"),
+          .perm = static_cast<crypto::PERM>(input_tree.value("perm", static_cast<uint32_t>(crypto::PERM::_no)) & static_cast<uint32_t>(crypto::PERM::_all)),
+          .enable_legacy_ordering = input_tree.value("enable_legacy_ordering", true),
+          .allow_client_commands = input_tree.value("allow_client_commands", true),
+          .always_use_virtual_display = input_tree.value("always_use_virtual_display", false),
+        };
       }
-
-      // A disable is applied even when an edit in the same request had to be undone: it cuts the client off.
-      if (input_tree.contains("enabled") && (change.applied || !input_tree.value("enabled", true))) {
-        const bool enabled = input_tree.value("enabled", true);
-        const auto enable_change = nvhttp::set_client_enabled(uuid, enabled);
-        // A disable that took effect is what the response reports as applied, even when a grant beside it was undone.
-        change = {.applied = (change.applied || !enabled) && enable_change.applied, .saved = change.saved && enable_change.saved};
-
-        // set_client_enabled() stops a disabled client's streams, also when the change couldn't be saved.
+      std::optional<bool> enabled;
+      if (input_tree.contains("enabled")) {
+        enabled = input_tree.value("enabled", true);
       }
+      // One save for the whole request; a disable stops the client's streams even when the save fails.
+      const auto change = nvhttp::update_client(uuid, settings, enabled);
 
       report_client_change(output_tree, change);
       send_response(response, output_tree);
@@ -1911,6 +1933,33 @@ namespace confighttp {
       BOOST_LOG(warning) << "Unpair: "sv << e.what();
       bad_request(response, e.what());
     }
+  }
+
+  /**
+   * @brief Retry saving the removal of clients unpaired while the state file couldn't be saved.
+   *
+   * Unpairs nothing else: clients paired now keep their pairing.
+   *
+   * @param response The HTTP response object.
+   * @param request The HTTP request object.
+   *
+   * @api_examples{/api/clients/retry-unpairs|:| POST|:| null}
+   */
+  void retryUnpairs(const resp_https_t &response, const req_https_t &request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+
+    std::string client_id = get_client_id(request);
+    if (!validate_csrf_token(response, request, client_id)) {
+      return;
+    }
+
+    print_req(request);
+
+    nlohmann::json output_tree;
+    report_client_change(output_tree, nvhttp::retry_pending_unpairs());
+    send_response(response, output_tree);
   }
 
   /**
@@ -3269,6 +3318,7 @@ namespace confighttp {
     server.resource["^/api/apps/reorder$"]["POST"] = reorderApps;  // Apollo
     server.resource["^/api/clients/disconnect$"]["POST"] = disconnect;  // Apollo
     server.resource["^/api/clients/list$"]["GET"] = getClients;
+    server.resource["^/api/clients/retry-unpairs$"]["POST"] = retryUnpairs;
     server.resource["^/api/clients/unpair$"]["POST"] = unpair;
     server.resource["^/api/clients/unpair-all$"]["POST"] = unpairAll;
     server.resource["^/api/clients/update$"]["POST"] = updateClient;
