@@ -319,14 +319,32 @@ TEST(LinuxCommandTest, TerminalIsFoundInTheChildsEnvironment) {
   write_script(child_bin / "sudo", record + "[ \"$1\" = -- ] && shift\nexec \"$@\"\n");
   EXPECT_EQ(tools.run(true, "/bin/sh -c 'exit 0'", "/", {{"PATH", child_bin.string()}, {"TERMINAL", ""}}), 0);
   auto log = read_file(tools.log);
-  EXPECT_TRUE(log.starts_with((child_bin / "foot").string() + "\n[sudo]\n[--]\n")) << log;
+  // sudo itself is Apollo's, by its path: the terminal does not look it up in the app's PATH.
+  EXPECT_TRUE(log.starts_with((child_bin / "foot").string() + "\n[" + (tools.bin / "sudo").string() + "]\n[--]\n")) << log;
 
   // TERMINAL comes from the app's environment too.
   fs::remove(tools.log);
   write_script(child_bin / "myterm", record + "shift\nexec \"$@\"\n");
   EXPECT_EQ(tools.run(true, "/bin/sh -c 'exit 0'", "/", {{"PATH", child_bin.string()}, {"TERMINAL", "myterm"}}), 0);
   log = read_file(tools.log);
-  EXPECT_TRUE(log.starts_with((child_bin / "myterm").string() + "\n[-e]\n[sudo]\n")) << log;
+  EXPECT_TRUE(log.starts_with((child_bin / "myterm").string() + "\n[-e]\n[" + (tools.bin / "sudo").string() + "]\n")) << log;
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(LinuxCommandTest, ElevationNeverUsesTheAppsPath) {
+  // The app's PATH has its own pkexec and lacks Apollo's: the launcher is still Apollo's.
+  fake_tools_t tools {"pkexec"};
+  auto app_bin = tools.tmp.path / "app-bin";
+  fs::create_directories(app_bin);
+  write_script(app_bin / "pkexec", "echo app-pkexec >> " + platf::command::to_string({tools.log.string()}) + "\nexit 9\n");
+  write_script(app_bin / "apollo-app-only-tool", "exit 0\n");
+  EXPECT_EQ(tools.run(true, "/bin/sh -c 'exit 0'", "/", {{"PATH", app_bin.string()}}), 0);
+  EXPECT_TRUE(read_file(tools.log).starts_with((tools.bin / "pkexec").string() + "\n")) << read_file(tools.log);
+
+  // A program only the app's PATH has never reaches the launcher (root would look for it in its own PATH).
+  fs::remove(tools.log);
+  EXPECT_EQ(tools.run(true, "apollo-app-only-tool", "/", {{"PATH", app_bin.string()}}), -1);
+  EXPECT_FALSE(fs::exists(tools.log));
 }
 
 // Bugs caught: 0, False positives: 0
@@ -346,7 +364,7 @@ TEST(LinuxCommandTest, RunCommandWithSudoAndTerminal) {
     fake_tools_t tools {"terminal"};
     EXPECT_EQ(tools.run(true, "/bin/sh -c 'exit 0'", "/"), 0);
     auto log = read_file(tools.log);
-    EXPECT_TRUE(log.starts_with((tools.bin / "xdg-terminal-exec").string() + "\n[sudo]\n[--]\n")) << log;
+    EXPECT_TRUE(log.starts_with((tools.bin / "xdg-terminal-exec").string() + "\n[" + (tools.bin / "sudo").string() + "]\n[--]\n")) << log;
     EXPECT_NE(log.find((tools.bin / "sudo").string() + "\n[--]\n"), std::string::npos) << log;
   }
   {

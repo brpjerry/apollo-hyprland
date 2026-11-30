@@ -132,8 +132,9 @@ and applications to Sunshine.
 }
 
 #### Binary (w/ working directory
-On Linux a command without a `/` is looked up in `PATH` only, as in a shell: name a program in the working directory
-as `./program`.
+On Linux a command without a `/` is looked up in the app's `PATH` only, as in a shell: name a program in the working
+directory as `./program`. An elevated command is looked up in the system's directories instead
+(`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`); give a program elsewhere by its full path.
 
 @tabs_grouped{platform|:|
   @tab{FreeBSD |:| <!-- -->

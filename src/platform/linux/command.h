@@ -52,6 +52,8 @@ namespace platf::command {
     std::string working_dir;  ///< For elevated commands; "/" if empty.
     std::string helper;  ///< Path of apollo-run-elevated, or "" for the `sh -c` fallback.
     std::vector<std::string> terminal;  ///< Terminal prefix for elevation_e::terminal (see terminal_prefix()).
+    std::string pkexec = "pkexec";  ///< The pkexec to run, by its path (found in Apollo's PATH, not the app's).
+    std::string sudo = "sudo";  ///< The sudo to run, by its path (found in Apollo's PATH, not the app's).
   };
 
   struct plan_t {

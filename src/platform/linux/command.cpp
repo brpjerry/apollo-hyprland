@@ -146,17 +146,17 @@ namespace platf::command {
     std::vector<std::string> argv;
     switch (options.elevation) {
       case elevation_e::pkexec:
-        argv = {"pkexec"};
+        argv = {options.pkexec};
         break;
       case elevation_e::sudo:
-        argv = {"sudo", "-n", "--"};
+        argv = {options.sudo, "-n", "--"};
         break;
       case elevation_e::terminal:
         if (options.terminal.empty()) {
           return std::nullopt;
         }
         argv = options.terminal;
-        argv.insert(argv.end(), {"sudo", "--"});
+        argv.insert(argv.end(), {options.sudo, "--"});
         break;
     }
 

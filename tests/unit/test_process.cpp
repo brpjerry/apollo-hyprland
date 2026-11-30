@@ -255,7 +255,7 @@ TEST(ProcessTest, WorkingDirectoryUsesTheWordsTheCommandRuns) {
   // A unique directory whose name needs quoting: a space and an apostrophe.
   auto dir_template = (fs::temp_directory_path() / "sunshine find working directory's test XXXXXX").string();  // NOSONAR(cpp:S5443): mkdtemp creates a private unique directory.
   ASSERT_NE(mkdtemp(dir_template.data()), nullptr);
-  const fs::path bin_dir {dir_template};
+  const auto bin_dir = fs::canonical(dir_template);
   const auto cleanup = util::fail_guard([&bin_dir]() {
     std::error_code ec;
     fs::remove_all(bin_dir, ec);
@@ -267,9 +267,12 @@ TEST(ProcessTest, WorkingDirectoryUsesTheWordsTheCommandRuns) {
   boost::process::v1::environment env;
   env["PATH"] = "/usr/bin:/bin";
   const boost::filesystem::path expected {bin_dir.string()};
-  EXPECT_EQ(proc::find_working_directory("\"" + executable.string() + "\" --flag", env), expected);
-  std::string escaped;
-  for (const char c : executable.string()) {
+  // TMPDIR is quoted on its own, so only the part under test's control is in the hand-made syntax.
+  const auto parent = platf::command::to_string({bin_dir.parent_path().string()});
+  const auto suffix = "/" + (bin_dir.filename() / "probe").string();
+  EXPECT_EQ(proc::find_working_directory(parent + "\"" + suffix + "\" --flag", env), expected);
+  std::string escaped = parent;
+  for (const char c : suffix) {
     if (c == ' ' || c == '\'') {
       escaped += '\\';
     }
@@ -424,7 +427,7 @@ TEST(ProcessTest, AbsoluteProgramResolvesWithoutACurrentDirectory) {
 
   boost::process::v1::environment env;
   env["PATH"] = "/usr/bin:/bin";
-  const auto launch = proc::resolve_launch((dir.path / "game" / "start").string(), "", env);
+  const auto launch = proc::resolve_launch(platf::command::to_string({(dir.path / "game" / "start").string()}), "", env);
   EXPECT_EQ(launch.working_dir, boost::filesystem::path((dir.path / "game").string()));
 }
 #endif
