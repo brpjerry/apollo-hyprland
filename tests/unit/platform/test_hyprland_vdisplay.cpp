@@ -1083,6 +1083,62 @@ TEST(HyprlandVdisplayTest, ReusingAnEndedOutputReadsSettingsEditedSinceItEnded) 
   EXPECT_TRUE(vd.remove(client_identity()));
 }
 
+// Bugs caught: 0, False positives: 0
+TEST(HyprlandVdisplayTest, LearnedChangeKeepsWhatWasEditedInTheFileMeanwhile) {
+  // The user changed the scale live (not saved: the monitor list failed at teardown) and edited the workspace in the
+  // file before reconnecting. Both survive: only what the session changed is written over the file's entry.
+  fake_hyprland_t hypr;
+  hyprland::vdisplay_t vd {hypr.options()};
+  ASSERT_EQ(vd.init(), status_e::ok);
+  hypr.wait_for_listener();
+  ASSERT_EQ(vd.create(client_identity(), "Living Room", {2560, 1600, 120000}), client_output);
+  hypr.update_monitor(client_output, [](fake_monitor_t &m) {
+    m.scale = 2.0;
+  });
+  hypr.monitors_fail = true;
+  EXPECT_FALSE(vd.remove(client_identity()));
+  hypr.monitors_fail = false;
+
+  const hyprland::display_settings_store_t store {hypr.settings_file()};
+  hyprland::display_settings_t edited;
+  edited.workspace = "games";
+  ASSERT_TRUE(store.save(client_output, edited));
+  ASSERT_EQ(vd.create(client_identity(), "Living Room", {2560, 1600, 120000}), client_output);
+  const auto saved = store.load(client_output);
+  EXPECT_EQ(saved.workspace, std::optional<std::string> {"games"});
+  ASSERT_TRUE(saved.scale);
+  EXPECT_DOUBLE_EQ(*saved.scale, 2.0);
+  EXPECT_TRUE(vd.remove(client_identity()));
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(HyprlandVdisplayTest, ReusingAnEndedOutputKeepsKnownSettingsWhenTheFileCannotBeRead) {
+  // The scale 2 is saved and in use; when the client is back, the file cannot be read (a symlink to a directory in
+  // its place). What is known stays, rather than defaults.
+  fake_hyprland_t hypr;
+  hyprland::display_settings_t remembered;
+  remembered.scale = 2.0;
+  remembered.scale_percent = 100;
+  ASSERT_TRUE(hyprland::display_settings_store_t {hypr.settings_file()}.save(client_output, remembered));
+  hyprland::vdisplay_t vd {hypr.options()};
+  ASSERT_EQ(vd.init(), status_e::ok);
+  hypr.wait_for_listener();
+  ASSERT_EQ(vd.create(client_identity(), "Living Room", {2560, 1600, 120000}), client_output);
+  ASSERT_DOUBLE_EQ(hypr.monitor(client_output)->scale, 2.0);
+  hypr.monitors_fail = true;
+  EXPECT_FALSE(vd.remove(client_identity()));
+  hypr.monitors_fail = false;
+
+  fs::remove(hypr.settings_file());
+  fs::create_directory_symlink(hypr.state_dir(), hypr.settings_file());
+  ASSERT_EQ(vd.create(client_identity(), "Living Room", {2560, 1600, 120000}), client_output);
+  auto m = hypr.monitor(client_output);
+  ASSERT_TRUE(m);
+  EXPECT_DOUBLE_EQ(m->scale, 2.0);
+  fs::remove(hypr.settings_file());
+  EXPECT_TRUE(vd.remove(client_identity()));
+}
+
 // Bugs caught: 1, False positives: 0
 TEST(HyprlandVdisplayTest, ReusingAnEndedOutputKeepsWhatTheUserChangedEvenIfItCannotBeSaved) {
   // As above, with a settings file that cannot be written (a directory in its place): the scale the user set must not

@@ -178,10 +178,26 @@ namespace hyprland {
     return result;
   }
 
-  display_settings_t display_settings_store_t::load(const std::string &output) const {
+  display_settings_t merge_changes(display_settings_t base, const display_settings_t &before, const display_settings_t &after) {
+    const auto take = [](auto &field, const auto &was, const auto &now) {
+      if (was != now) {
+        field = now;
+      }
+    };
+    take(base.client_name, before.client_name, after.client_name);
+    take(base.scale, before.scale, after.scale);
+    take(base.scale_percent, before.scale_percent, after.scale_percent);
+    take(base.transform, before.transform, after.transform);
+    take(base.bitdepth, before.bitdepth, after.bitdepth);
+    take(base.position, before.position, after.position);
+    take(base.workspace, before.workspace, after.workspace);
+    return base;
+  }
+
+  display_settings_t display_settings_store_t::load(const std::string &output, const display_settings_t &on_read_error) const {
     const auto all = read_all();
     if (!all) {
-      return {};
+      return on_read_error;
     }
     auto it = all->find(output);
     return it == all->end() ? display_settings_t {} : settings_from_json(it->second);

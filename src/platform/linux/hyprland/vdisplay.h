@@ -251,6 +251,7 @@ namespace hyprland {
       monitor_rule_t rule;  ///< The rule last applied, re-applied after a config reload.
       display_settings_t settings;  ///< Remembered settings for this output (loaded at create(), then learned).
       bool settings_dirty = false;  ///< Learned settings the settings file could not take yet.
+      display_settings_t file_settings;  ///< The settings as last read from or written to the file: what changed since.
       int scale_percent = 100;  ///< The session's scale factor.
       bool isolated = false;
       std::optional<monitor_info_t> baseline;  ///< The output right after Apollo last applied its rule.

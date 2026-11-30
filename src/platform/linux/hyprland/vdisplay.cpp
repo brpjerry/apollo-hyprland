@@ -338,8 +338,10 @@ namespace hyprland {
       entry.identity = identity;
       // Settings the file could not take yet are newer than the file; otherwise the file has the latest (it may have
       // been edited between sessions).
+      // A file that cannot be read keeps what is known.
       if (!entry.settings_dirty) {
-        entry.settings = store_.load(name);
+        entry.settings = store_.load(name, entry.settings);
+        entry.file_settings = entry.settings;
       }
       entry.settings.client_name = client_name;
       entry.scale_percent = mode.scale_percent > 0 ? mode.scale_percent : 100;
@@ -675,14 +677,18 @@ namespace hyprland {
     if (learned == entry.settings && !entry.settings_dirty) {
       return;
     }
-    BOOST_LOG(info) << "Hyprland virtual display: remembering "sv << name << " settings "sv << settings_to_json(learned).dump()
+    // Only what changed since the file was read goes into it: fields edited there meanwhile stay.
+    const auto merged = merge_changes(store_.load(name, entry.file_settings), entry.file_settings, learned);
+    BOOST_LOG(info) << "Hyprland virtual display: remembering "sv << name << " settings "sv << settings_to_json(merged).dump()
                     << " (was "sv << settings_to_json(entry.settings).dump() << ')';
-    entry.settings_dirty = !store_.save(name, learned);
+    entry.settings_dirty = !store_.save(name, merged);
     if (entry.settings_dirty) {
       BOOST_LOG(warning) << "Hyprland virtual display: cannot save settings to "sv << store_.path().string();
+    } else {
+      entry.file_settings = merged;
     }
     // Rules built later in this session (set_hdr) must carry the user's changes rather than undo them.
-    entry.settings = learned;
+    entry.settings = merged;
   }
 
   bool vdisplay_t::focus_monitor_locked(const std::string &monitor) {

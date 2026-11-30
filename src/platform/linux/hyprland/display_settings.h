@@ -52,6 +52,13 @@ namespace hyprland {
   nlohmann::json settings_to_json(const display_settings_t &settings);
 
   /**
+   * @brief `base` with the fields that differ between `before` and `after` taken from `after`.
+   *
+   * Applies what a session changed to settings read from the file since, so edits made there to other fields stay.
+   */
+  display_settings_t merge_changes(display_settings_t base, const display_settings_t &before, const display_settings_t &after);
+
+  /**
    * @brief Parse one entry of the settings file. Fields with the wrong type or out of range are ignored.
    */
   display_settings_t settings_from_json(const nlohmann::json &json);
@@ -70,9 +77,11 @@ namespace hyprland {
     explicit display_settings_store_t(std::filesystem::path path);
 
     /**
-     * @brief The settings for an output, or default settings if there are none (or the file is unreadable).
+     * @brief The settings for an output, or default settings if the file has none for it.
+     * @param output The output name.
+     * @param on_read_error What to use when the file cannot be read (what the caller knows already).
      */
-    display_settings_t load(const std::string &output) const;
+    display_settings_t load(const std::string &output, const display_settings_t &on_read_error = {}) const;
 
     /**
      * @brief Store the settings for an output, replacing what was there. Empty settings remove the entry.
