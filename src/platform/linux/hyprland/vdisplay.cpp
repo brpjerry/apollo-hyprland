@@ -678,12 +678,15 @@ namespace hyprland {
       return;
     }
     // Only what changed since the file was read goes into it: fields edited there meanwhile stay.
-    const auto merged = merge_changes(store_.load(name, entry.file_settings), entry.file_settings, learned);
+    const auto fresh = store_.load(name, entry.file_settings);
+    const auto merged = merge_changes(fresh, entry.file_settings, learned);
     BOOST_LOG(info) << "Hyprland virtual display: remembering "sv << name << " settings "sv << settings_to_json(merged).dump()
                     << " (was "sv << settings_to_json(entry.settings).dump() << ')';
     entry.settings_dirty = !store_.save(name, merged);
     if (entry.settings_dirty) {
       BOOST_LOG(warning) << "Hyprland virtual display: cannot save settings to "sv << store_.path().string();
+      // What the file has now: a later retry must not take its edits for this session's changes.
+      entry.file_settings = fresh;
     } else {
       entry.file_settings = merged;
     }

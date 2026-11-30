@@ -185,8 +185,11 @@ namespace hyprland {
       }
     };
     take(base.client_name, before.client_name, after.client_name);
-    take(base.scale, before.scale, after.scale);
-    take(base.scale_percent, before.scale_percent, after.scale_percent);
+    // One setting: a scale only means something with the scale factor it was learned at.
+    if (before.scale != after.scale || before.scale_percent != after.scale_percent) {
+      base.scale = after.scale;
+      base.scale_percent = after.scale_percent;
+    }
     take(base.transform, before.transform, after.transform);
     take(base.bitdepth, before.bitdepth, after.bitdepth);
     take(base.position, before.position, after.position);

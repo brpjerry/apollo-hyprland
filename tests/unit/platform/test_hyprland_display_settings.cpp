@@ -151,6 +151,27 @@ TEST(HyprlandDisplaySettingsTest, StoreThatCannotBeReadLoadsNothingAndSavesNothi
 }
 
 // Bugs caught: 0, False positives: 0
+TEST(HyprlandDisplaySettingsTest, MergeKeepsTheScaleWithItsFactor) {
+  // The session changed the scale at an unchanged 150% factor; the file's entry was deleted meanwhile. The scale only
+  // means something with its factor, so both go in.
+  display_settings_t before;
+  before.scale = 1.5;
+  before.scale_percent = 150;
+  auto after = before;
+  after.scale = 2.0;
+  const auto merged = hyprland::merge_changes({}, before, after);
+  EXPECT_EQ(merged.scale, std::optional<double> {2.0});
+  EXPECT_EQ(merged.scale_percent, std::optional<int> {150});
+
+  // Fields the session did not touch keep the file's value.
+  display_settings_t file;
+  file.workspace = "games";
+  file.scale = 1.0;
+  file.scale_percent = 100;
+  EXPECT_EQ(hyprland::merge_changes(file, before, before), file);
+}
+
+// Bugs caught: 0, False positives: 0
 TEST(HyprlandDisplaySettingsTest, WorkspaceNamesAndSelectors) {
   EXPECT_EQ(default_workspace_name("APOLLO-1a2b3c4d"), "apollo-1a2b3c4d");
   EXPECT_EQ(workspace_selector("apollo-1a2b3c4d"), "name:apollo-1a2b3c4d");
