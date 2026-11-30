@@ -700,7 +700,9 @@ static nvhttp::client_settings_t settings_with(const crypto::PERM perm, const nv
 // One request, one write: a permission removal beside a repeated enabled state isn't confirmed by any other write.
 // Bugs caught: 0, False positives: 0
 TEST_F(UnsavableClientStateTest, ACombinedRequestReportsItsOneSave) {
+  const auto failed_writes = nvhttp::test_support::state_writes();
   const auto unsaved = nvhttp::update_client(uuid, settings_with(crypto::PERM::list), true);
+  EXPECT_EQ(nvhttp::test_support::state_writes(), failed_writes + 1);
   EXPECT_FALSE(unsaved);
   EXPECT_TRUE(unsaved.applied);
   EXPECT_FALSE(unsaved.saved);
@@ -713,7 +715,9 @@ TEST_F(UnsavableClientStateTest, ACombinedRequestReportsItsOneSave) {
     std::ofstream out(state_file);
     out << "{}";
   }
+  const auto writes = nvhttp::test_support::state_writes();
   EXPECT_TRUE(nvhttp::update_client(uuid, settings_with(crypto::PERM::list), false));
+  EXPECT_EQ(nvhttp::test_support::state_writes(), writes + 1);
   nvhttp::test_support::reset_client_state();
   nvhttp::test_support::reload_client_state();
   const auto client = nvhttp::get_all_clients().at(1);
@@ -743,6 +747,33 @@ TEST_F(UnsavableClientStateTest, AFailedSaveUndoesGrantsAndKeepsRevocations) {
   const auto both_undone = nvhttp::update_client(uuid, settings_with(crypto::PERM::_all), true);
   EXPECT_FALSE(both_undone.applied);
   EXPECT_TRUE(both_undone.partly.empty());
+  expect_state_file_untouched();
+}
+
+// A grant beside the client's existing enabled state: the grant is undone and the repeat changed nothing, so the
+// request was not made, and nothing claims the enabled client is disabled.
+// Bugs caught: 0, False positives: 0
+TEST_F(UnsavableClientStateTest, AnUndoneGrantBesideARepeatedStateIsNotMade) {
+  const auto change = nvhttp::update_client(uuid, settings_with(crypto::PERM::_all), true);
+  EXPECT_FALSE(change.applied);
+  EXPECT_FALSE(change.saved);
+  EXPECT_TRUE(change.partly.empty());
+  EXPECT_TRUE(nvhttp::test_support::authorize_client_certificate(credentials.x509));
+  EXPECT_EQ(nvhttp::get_all_clients().at(1).at("perm"), static_cast<std::uint32_t>(crypto::PERM::_default));
+
+  // A repeated state alone is in effect, though its save failed.
+  const auto repeat = nvhttp::update_client(uuid, std::nullopt, true);
+  EXPECT_TRUE(repeat.applied);
+  EXPECT_FALSE(repeat.saved);
+}
+
+// The endpoint only requires the UUID: an update that requests nothing doesn't touch the file.
+// Bugs caught: 0, False positives: 0
+TEST_F(UnsavableClientStateTest, AnUpdateThatRequestsNothingSavesNothing) {
+  const auto writes = nvhttp::test_support::state_writes();
+  const auto change = nvhttp::update_client(uuid, std::nullopt, std::nullopt);
+  EXPECT_TRUE(change);
+  EXPECT_EQ(nvhttp::test_support::state_writes(), writes);
   expect_state_file_untouched();
 }
 

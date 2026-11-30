@@ -270,6 +270,10 @@ namespace nvhttp {
    */
   std::unordered_set<std::string> pending_unpairs;
 
+  /**
+   * @brief How many times write_state() tried to write the state file, for tests. Guarded by `client_auth_mutex()`.
+   */
+  std::size_t state_write_count = 0;
 
   /**
    * @brief Write the current state to its backing store.
@@ -278,6 +282,7 @@ namespace nvhttp {
    * @note The caller must hold `client_auth_mutex()`. A file system error is a failed save, not an exception.
    */
   bool write_state() {
+    ++state_write_count;
     nlohmann::json root = nlohmann::json::object();
     // If the state file exists, try to read it. A failed check (an inaccessible directory) is a failed save, not an
     // exception past the caller's rollback or stream shutdown.
@@ -2526,6 +2531,10 @@ namespace nvhttp {
   }
 
   client_change_t update_client(const std::string &uuid, const std::optional<client_settings_t> &settings, const std::optional<bool> enabled) {
+    if (!settings && !enabled) {
+      // Nothing requested: nothing to change or save (the endpoint only requires the UUID).
+      return {.applied = true};
+    }
     client_change_t change;
     std::string cert;
     std::string name;
@@ -2575,9 +2584,11 @@ namespace nvhttp {
           named_cert.enabled = previous.enabled;
           rebuild_client_cert_chain();
         }
+        // Only a real change of the enabled state counts as kept beside an undone part (that is a disable; a changed
+        // enable is undone): a repeated state changes nothing.
         const bool settings_kept = settings && !settings_undone;
-        const bool enabled_kept = enabled && !enable_undone;
-        change.applied = settings_kept || enabled_kept;
+        const bool disable_kept = enabled_changed && !enable_undone;
+        change.applied = (!settings_undone && !enable_undone) || settings_kept || disable_kept;
         if (change.applied && (settings_undone || enable_undone)) {
           change.partly = std::format(
             "The save failed: {} is in effect but may be undone on restart, and {} was not made.",
@@ -2727,6 +2738,11 @@ namespace nvhttp {
     std::size_t cert_chain_rebuilds() {
       std::lock_guard lock {client_auth_mutex()};
       return cert_chain_rebuild_count;
+    }
+
+    std::size_t state_writes() {
+      std::lock_guard lock {client_auth_mutex()};
+      return state_write_count;
     }
 
     void reset_client_state() {

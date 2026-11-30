@@ -569,7 +569,8 @@ namespace nvhttp {
    * @param uuid The client's UUID.
    * @param settings New settings, or no value to keep them.
    * @param enabled New enabled state, or no value to keep it.
-   * @return Whether the change is in effect and saved. When only part of it stayed in effect, `partly` says which.
+   * @return Whether the change is in effect and saved. When only part of it stayed in effect, `partly` says which. A
+   * request with neither settings nor an enabled state changes nothing and saves nothing (`applied` and `saved`).
    */
   client_change_t update_client(const std::string &uuid, const std::optional<client_settings_t> &settings, std::optional<bool> enabled);
 
@@ -648,6 +649,13 @@ namespace nvhttp {
      * @return The count since the process started.
      */
     std::size_t cert_chain_rebuilds();
+
+    /**
+     * @brief How many times the paired-client state file was written (or a write was tried).
+     *
+     * @return The count since the process started.
+     */
+    std::size_t state_writes();
 
     /**
      * @brief Add a paired-client record for authorization tests.
