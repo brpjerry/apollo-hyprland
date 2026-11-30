@@ -1131,6 +1131,7 @@ namespace wl {
     zwlr_screencopy_frame_v1_destroy(frame);
     pending_copy = nullptr;
     status = READY;
+    // Only a completed frame shows the stream works (cancel() also sets READY).
     had_frame = true;
   }
 
@@ -1174,7 +1175,6 @@ namespace wl {
     get_next_frame()->destroy();
 
     status = READY;
-    had_frame = true;
     return true;
   }
 

@@ -518,12 +518,27 @@ TEST_F(WaylandShmProtocolTest, AFailedGbmAllocationWithoutShmReinitializes) {
   // A format GBM can't allocate, and no SHM to fall back to. GBM failures can be temporary (on a GPU-less runner GBM
   // can't even start): reopen and try again rather than end the stream.
   advertise_dmabuf = true;
-  dmabuf_format = 0;
+  dmabuf_format = fourcc_code('B', 'A', 'D', '!');
   capture->listen(connection.manager, connection.dmabuf, nullptr, nullptr, connection.output);
   ASSERT_TRUE(sync());
+  // Checked before the compositor could answer an import request: an allocation that succeeded would still be waiting
+  // here (and the fake compositor's rejection of the import would give REINIT too, a round trip later).
+  ASSERT_EQ(capture->status, wl::dmabuf_t::REINIT);
   ASSERT_TRUE(sync());
   EXPECT_EQ(copies, 0);
-  EXPECT_EQ(capture->status, wl::dmabuf_t::REINIT);
+}
+
+// Bugs caught: 0, False positives: 0
+TEST_F(WaylandShmProtocolTest, ACancelledCopyDoesNotCountAsAWorkingStream) {
+  // The first copy is cancelled (e.g. the cursor setting changed) before any frame completed; the replacement request
+  // then gets only an unusable offer. The capture never worked, so this is the permanent mismatch.
+  start();
+  ASSERT_EQ(capture->status, wl::dmabuf_t::WAITING);
+  ASSERT_TRUE(capture->cancel());
+  ASSERT_TRUE(sync());
+  shm_format = WL_SHM_FORMAT_RGB565;
+  start();
+  EXPECT_EQ(capture->status, wl::dmabuf_t::FAILED);
 }
 
 // Bugs caught: 0, False positives: 0
