@@ -15,6 +15,7 @@
 #include <iostream>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -264,15 +265,35 @@ namespace nvhttp {
   }
 
   /**
-   * @brief Persist the current state to its backing store.
+   * @brief UUIDs of the clients unpaired since the last successful save, which the state file still holds.
+   *
+   * Guarded by `client_auth_mutex()`.
+   */
+  std::unordered_set<std::string> pending_unpairs;
+
+  /**
+   * @brief How many times write_state() tried to write the state file, for tests. Guarded by `client_auth_mutex()`.
+   */
+  std::size_t state_write_count = 0;
+
+  /**
+   * @brief Write the current state to its backing store.
    *
    * @return `true` when the state file now holds the in-memory state.
-   * @note The caller must hold `client_auth_mutex()`.
+   * @note The caller must hold `client_auth_mutex()`. A file system error is a failed save, not an exception.
    */
-  bool save_state() {
+  bool write_state() {
+    ++state_write_count;
     nlohmann::json root = nlohmann::json::object();
-    // If the state file exists, try to read it.
-    if (fs::exists(config::nvhttp.file_state)) {
+    // If the state file exists, try to read it. A failed check (an inaccessible directory) is a failed save, not an
+    // exception past the caller's rollback or stream shutdown.
+    std::error_code exists_error;
+    const bool exists = fs::exists(config::nvhttp.file_state, exists_error);
+    if (exists_error) {
+      BOOST_LOG(error) << "Couldn't check "sv << config::nvhttp.file_state << ": "sv << exists_error.message();
+      return false;
+    }
+    if (exists) {
       try {
         std::ifstream in(config::nvhttp.file_state);
         in >> root;
@@ -297,25 +318,14 @@ namespace nvhttp {
     client_t &client = client_root;
     nlohmann::json named_cert_nodes = nlohmann::json::array();
 
-    std::unordered_map<std::string, int> name_counts;
-
     for (auto &named_cert_p : client.named_devices) {
       // Persist every record, duplicates included: is_client_enabled() rejects a certificate with several records, and
       // dropping all but the first would authorize it again after a restart. Re-pairing resolves the duplicates.
       {
         nlohmann::json named_cert_node = nlohmann::json::object();
-        std::string base_name = named_cert_p->name;
-        // Remove any pending id suffix (e.g., " (2)") if present.
-        size_t pos = base_name.find(" (");
-        if (pos != std::string::npos) {
-          base_name = base_name.substr(0, pos);
-        }
-        int count = name_counts[base_name]++;
-        std::string final_name = base_name;
-        if (count > 0) {
-          final_name += " (" + std::to_string(count + 1) + ")";
-        }
-        named_cert_node["name"] = final_name;
+        // Saved as stored: clients are identified by UUID, and nothing needs their names to be unique (they are
+        // only shown and logged), so two clients may share one.
+        named_cert_node["name"] = named_cert_p->name;
         named_cert_node["cert"] = named_cert_p->cert;
         named_cert_node["uuid"] = named_cert_p->uuid;
         named_cert_node["display_mode"] = named_cert_p->display_mode;
@@ -359,6 +369,21 @@ namespace nvhttp {
   }
 
   /**
+   * @brief Persist the current state to its backing store, unless this run keeps its state in memory only.
+   *
+   * @return `true` when the state file now holds the in-memory state, or persistence is disabled for this run (the
+   * fresh-state flag: the state file holds pairings this run didn't load, which must not be overwritten).
+   * @note The caller must hold `client_auth_mutex()`.
+   */
+  bool save_state() {
+    if (!config::sunshine.flags[config::flag::FRESH_STATE] && !write_state()) {
+      return false;
+    }
+    pending_unpairs.clear();
+    return true;
+  }
+
+  /**
    * @brief Replace invalid UTF-8 in a client-supplied name, which the state file and the client list can't hold.
    *
    * @param text Name as received.
@@ -380,11 +405,17 @@ namespace nvhttp {
   }
 
   /**
+   * @brief How many times rebuild_client_cert_chain() ran, for tests. Guarded by `client_auth_mutex()`.
+   */
+  std::size_t cert_chain_rebuild_count = 0;
+
+  /**
    * @brief Rebuild the GameStream trust stores from enabled paired-client records.
    *
    * @note The caller must hold `client_auth_mutex()`.
    */
   void rebuild_client_cert_chain() {
+    ++cert_chain_rebuild_count;
     cert_chain.clear();
     for (const auto &named_cert_p : client_root.named_devices) {
       if (!named_cert_p->enabled) {
@@ -467,6 +498,7 @@ namespace nvhttp {
     nlohmann::json root = has_root ? tree["root"] : nlohmann::json::object();
     const auto uid = root.contains("uniqueid") && root["uniqueid"].is_string() ? root["uniqueid"].get<std::string>() : std::string {};
     bool repaired_id = false;
+    bool repaired_client_uuid = false;
     try {
       http::uuid = uuid_util::uuid_t::parse(uid);
       http::unique_id = uid;
@@ -513,6 +545,11 @@ namespace nvhttp {
         named_cert_p->name = util::get_non_string_json_value<std::string>(el, "name", "");
         named_cert_p->cert = util::get_non_string_json_value<std::string>(el, "cert", "");
         named_cert_p->uuid = util::get_non_string_json_value<std::string>(el, "uuid", "");
+        if (named_cert_p->uuid.empty()) {
+          // The Web UI and the API address clients by UUID and reject an empty one: give it one, keeping the rest.
+          named_cert_p->uuid = uuid_util::uuid_t::generate().string();
+          repaired_client_uuid = true;
+        }
         named_cert_p->display_mode = util::get_non_string_json_value<std::string>(el, "display_mode", "");
         named_cert_p->perm = (PERM)(util::get_non_string_json_value<uint32_t>(el, "perm", (uint32_t)PERM::_all)) & PERM::_all;
         named_cert_p->enable_legacy_ordering = util::get_non_string_json_value<bool>(el, "enable_legacy_ordering", true);
@@ -536,7 +573,8 @@ namespace nvhttp {
     std::lock_guard lock {client_auth_mutex()};
     client_root = std::move(client);
     rebuild_client_cert_chain();
-    if (repaired_id && !config::sunshine.flags[config::flag::FRESH_STATE]) {
+    // Saved right away, so the repaired identifiers stay the same across restarts.
+    if ((repaired_id || repaired_client_uuid) && !config::sunshine.flags[config::flag::FRESH_STATE]) {
       save_state();
     }
   }
@@ -580,7 +618,7 @@ namespace nvhttp {
       rebuild_client_cert_chain();
 
       // A pairing that can't be saved would be gone after a restart: undo it and report the failure.
-      if (!config::sunshine.flags[config::flag::FRESH_STATE] && !save_state()) {
+      if (!save_state()) {
         client_root.named_devices = previous;
         rebuild_client_cert_chain();
         return {};
@@ -1649,11 +1687,14 @@ namespace nvhttp {
     response->close_connection_after_response = true;
   }
 
-  nlohmann::json get_all_clients() {
+  nlohmann::json get_all_clients(bool *unpair_pending) {
     nlohmann::json named_cert_nodes = nlohmann::json::array();
     std::list<std::string> connected_uuids = rtsp_stream::get_all_session_uuids();
 
     std::lock_guard lock {client_auth_mutex()};
+    if (unpair_pending) {
+      *unpair_pending = !pending_unpairs.empty();
+    }
     for (const auto &named_cert : client_root.named_devices) {
       nlohmann::json named_cert_node;
       named_cert_node["name"] = named_cert->name;
@@ -2408,8 +2449,17 @@ namespace nvhttp {
     return one_time_pin;
   }
 
+  client_change_t retry_pending_unpairs() {
+    std::lock_guard lock {client_auth_mutex()};
+    // Only a save: another save (a new pairing, say) may already have written the removals.
+    return {.applied = true, .saved = pending_unpairs.empty() || save_state()};
+  }
+
   client_change_t erase_all_clients() {
     std::lock_guard lock {client_auth_mutex()};
+    for (const auto &client : client_root.named_devices) {
+      pending_unpairs.insert(client->uuid);
+    }
     client_root = {};
     rebuild_client_cert_chain();
     // A revocation stays in effect even when it can't be saved: an admin must be able to cut clients off.
@@ -2452,67 +2502,152 @@ namespace nvhttp {
    * @param after Record after the edit.
    */
   bool only_revokes(const crypto::named_cert_t &before, const crypto::named_cert_t &after) {
-    const auto same_commands = [](const cmd_list_t &a, const cmd_list_t &b) {
-      return std::ranges::equal(a, b, [](const auto &x, const auto &y) {
-        return x.cmd == y.cmd && x.elevated == y.elevated;
-      });
+    // Each remaining command is a later command of the old list, no more elevated: removals and lost elevation only.
+    // Matching in order also keeps an added duplicate or a reordering from counting as a removal.
+    const auto only_removes_commands = [](const cmd_list_t &old_commands, const cmd_list_t &new_commands) {
+      auto next = old_commands.begin();
+      for (const auto &command : new_commands) {
+        next = std::find_if(next, old_commands.end(), [&command](const auto &old) {
+          return old.cmd == command.cmd && (!command.elevated || old.elevated);
+        });
+        if (next == old_commands.end()) {
+          return false;
+        }
+        ++next;
+      }
+      return true;
     };
     const auto before_perm = static_cast<std::uint32_t>(before.perm);
     const auto after_perm = static_cast<std::uint32_t>(after.perm);
     return (after_perm & ~before_perm) == 0 &&
            (!after.allow_client_commands || before.allow_client_commands) &&
            after.name == before.name && after.display_mode == before.display_mode &&
-           same_commands(after.do_cmds, before.do_cmds) && same_commands(after.undo_cmds, before.undo_cmds) &&
+           only_removes_commands(before.do_cmds, after.do_cmds) && only_removes_commands(before.undo_cmds, after.undo_cmds) &&
            after.enable_legacy_ordering == before.enable_legacy_ordering &&
            after.always_use_virtual_display == before.always_use_virtual_display;
   }
 
+  client_change_t update_client(const std::string &uuid, const std::optional<client_settings_t> &settings, const std::optional<bool> enabled) {
+    if (uuid.empty()) {
+      return {};  // No client has an empty UUID.
+    }
+    if (!settings && !enabled) {
+      // Nothing requested: nothing to change or save (the endpoint only requires the UUID).
+      return {.applied = true};
+    }
+    client_change_t change;
+    std::string cert;
+    std::string name;
+    crypto::PERM perm = crypto::PERM::_no;
+    bool settings_in_effect = false;
+    {
+      std::lock_guard lock {client_auth_mutex()};
+      const auto client = std::ranges::find_if(client_root.named_devices, [&uuid](const p_named_cert_t &named_cert_p) {
+        return named_cert_p->uuid == uuid;
+      });
+      if (client == client_root.named_devices.end()) {
+        return change;
+      }
+      auto &named_cert = **client;
+      const auto previous = named_cert;
+      if (settings) {
+        named_cert.name = settings->name;
+        named_cert.display_mode = settings->display_mode;
+        named_cert.perm = settings->perm;
+        named_cert.do_cmds = settings->do_cmds;
+        named_cert.undo_cmds = settings->undo_cmds;
+        named_cert.enable_legacy_ordering = settings->enable_legacy_ordering;
+        named_cert.allow_client_commands = settings->allow_client_commands;
+        named_cert.always_use_virtual_display = settings->always_use_virtual_display;
+      }
+      if (enabled) {
+        named_cert.enabled = *enabled;
+      }
+      const bool enabled_changed = named_cert.enabled != previous.enabled;
+      if (enabled_changed) {
+        rebuild_client_cert_chain();
+      }
+
+      // One write for the whole request.
+      change = {.applied = true, .saved = save_state()};
+      bool settings_undone = false;
+      if (!change.saved) {
+        // Grants are undone; revocations stay in effect, so an admin can always cut a client off.
+        settings_undone = settings && !only_revokes(previous, named_cert);
+        const bool enable_undone = enabled_changed && named_cert.enabled;
+        if (settings_undone) {
+          const bool kept_enabled = named_cert.enabled;
+          named_cert = previous;
+          named_cert.enabled = kept_enabled;
+        }
+        if (enable_undone) {
+          named_cert.enabled = previous.enabled;
+          rebuild_client_cert_chain();
+        }
+        // A disable is never undone and always stops the client's streams below, a repeated one too, so it counts as
+        // kept. A changed enable is undone; a repeated enable changes nothing.
+        const bool settings_kept = settings && !settings_undone;
+        const bool disable_kept = enabled && !*enabled;
+        change.applied = (!settings_undone && !enable_undone) || settings_kept || disable_kept;
+        if (change.applied && (settings_undone || enable_undone)) {
+          change.partly = std::format(
+            "The save failed: {} is in effect but may be undone on restart, and {} was not made.",
+            settings_kept ? "the settings change" : "disabling the client",
+            settings_undone ? "the settings change" : "enabling the client"
+          );
+        }
+      }
+      settings_in_effect = settings && !settings_undone;
+      cert = named_cert.cert;
+      name = named_cert.name;
+      perm = named_cert.perm;
+    }
+
+    // After the record: a request that starts now already sees the new permissions.
+    if (settings_in_effect) {
+      find_and_udpate_session_info(uuid, name, perm);
+    }
+    // A disabled client loses its streams, and the app when nobody else streams it (a disable is never undone).
+    if (enabled && !*enabled) {
+      rtsp_stream::terminate_sessions_by_cert(cert);
+      if (rtsp_stream::session_count() == 0 && proc::proc.running() > 0) {
+        proc::proc.terminate();
+      }
+    }
+    return change;
+  }
+
   client_change_t update_device_info(
-    const std::string& uuid,
-    const std::string& name,
-    const std::string& display_mode,
-    const cmd_list_t& do_cmds,
-    const cmd_list_t& undo_cmds,
+    const std::string &uuid,
+    const std::string &name,
+    const std::string &display_mode,
+    const cmd_list_t &do_cmds,
+    const cmd_list_t &undo_cmds,
     const crypto::PERM newPerm,
     const bool enable_legacy_ordering,
     const bool allow_client_commands,
     const bool always_use_virtual_display
   ) {
-    client_change_t change;
-    {
-      std::lock_guard lock {client_auth_mutex()};
-      for (const auto &named_cert_p : client_root.named_devices) {
-        if (named_cert_p->uuid == uuid) {
-          const auto previous = *named_cert_p;
-          named_cert_p->name = name;
-          named_cert_p->display_mode = display_mode;
-          named_cert_p->perm = newPerm;
-          named_cert_p->do_cmds = do_cmds;
-          named_cert_p->undo_cmds = undo_cmds;
-          named_cert_p->enable_legacy_ordering = enable_legacy_ordering;
-          named_cert_p->allow_client_commands = allow_client_commands;
-          named_cert_p->always_use_virtual_display = always_use_virtual_display;
-          change = {.applied = true, .saved = save_state()};
-          // An edit that grants anything is undone when it can't be saved; one that only revokes stays in effect.
-          if (!change.saved && !only_revokes(previous, *named_cert_p)) {
-            *named_cert_p = previous;
-            change.applied = false;
-          }
-          break;
-        }
-      }
-    }
-
-    // After the record: a request that starts now already sees the new permissions.
-    if (change.applied) {
-      find_and_udpate_session_info(uuid, name, newPerm);
-    }
-    return change;
+    return update_client(
+      uuid,
+      client_settings_t {
+        .name = name,
+        .display_mode = display_mode,
+        .do_cmds = do_cmds,
+        .undo_cmds = undo_cmds,
+        .perm = newPerm,
+        .enable_legacy_ordering = enable_legacy_ordering,
+        .allow_client_commands = allow_client_commands,
+        .always_use_virtual_display = always_use_virtual_display,
+      },
+      std::nullopt
+    );
   }
 
   client_change_t unpair_client(const std::string_view uuid) {
     bool no_clients_left = false;
     bool saved = true;
+    bool retried = false;
     std::vector<std::string> removed_certs;
     {
       std::lock_guard lock {client_auth_mutex()};
@@ -2527,14 +2662,23 @@ namespace nvhttp {
 
       rebuild_client_cert_chain();
       // A revocation stays in effect even when it can't be saved (the caller reports that it will be undone on
-      // restart): an admin must be able to cut a client off.
+      // restart): an admin must be able to cut a client off. Retrying the unpair of a client that is already gone
+      // retries that save.
       if (!removed_certs.empty()) {
+        pending_unpairs.emplace(uuid);
+      }
+      retried = removed_certs.empty() && pending_unpairs.contains(std::string {uuid});
+      if (!removed_certs.empty() || retried) {
         saved = save_state();
       }
       no_clients_left = client_root.named_devices.empty();
     }
 
     const bool removed = !removed_certs.empty();
+    if (retried) {
+      // The client is already gone from memory; the save decides whether that lasts.
+      return {.applied = true, .saved = saved};
+    }
     if (removed) {
       // Every stream of the client, and the input devices it kept for a resume, not just the first stream found.
       for (const auto &cert : removed_certs) {
@@ -2550,36 +2694,7 @@ namespace nvhttp {
   }
 
   client_change_t set_client_enabled(const std::string_view uuid, bool enabled) {
-    client_change_t change;
-    std::string cert;
-    {
-      std::lock_guard lock {client_auth_mutex()};
-      for (auto &named_cert_p : client_root.named_devices) {
-        if (named_cert_p->uuid == uuid) {
-          const bool was_enabled = named_cert_p->enabled;
-          named_cert_p->enabled = enabled;
-          rebuild_client_cert_chain();
-          change = {.applied = true, .saved = save_state()};
-          // Enabling is undone when it can't be saved; disabling stays in effect so a client can always be cut off.
-          if (!change.saved && enabled && !was_enabled) {
-            named_cert_p->enabled = was_enabled;
-            rebuild_client_cert_chain();
-            change.applied = false;
-          }
-          cert = named_cert_p->cert;
-          break;
-        }
-      }
-    }
-
-    // A disabled client loses its streams, and the app when nobody else streams it.
-    if (change.applied && !enabled) {
-      rtsp_stream::terminate_sessions_by_cert(cert);
-      if (rtsp_stream::session_count() == 0 && proc::proc.running() > 0) {
-        proc::proc.terminate();
-      }
-    }
-    return change;
+    return update_client(std::string {uuid}, std::nullopt, enabled);
   }
 
   std::string get_cert_by_uuid(const std::string_view uuid) {
@@ -2620,10 +2735,21 @@ namespace nvhttp {
       pair<SimpleWeb::HTTP>(std::move(response), std::move(request));
     }
 
+    std::size_t cert_chain_rebuilds() {
+      std::lock_guard lock {client_auth_mutex()};
+      return cert_chain_rebuild_count;
+    }
+
+    std::size_t state_writes() {
+      std::lock_guard lock {client_auth_mutex()};
+      return state_write_count;
+    }
+
     void reset_client_state() {
       std::lock_guard lock {client_auth_mutex()};
       client_root = {};
       cert_chain.clear();
+      pending_unpairs.clear();
     }
 
     std::string add_client(const std::string &name, std::string cert, bool enabled) {

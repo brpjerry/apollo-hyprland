@@ -1,5 +1,25 @@
-const getStoredTheme = () => localStorage.getItem('theme')
-const setStoredTheme = theme => localStorage.setItem('theme', theme)
+// A browser can deny storage (even reading `localStorage` can throw): a theme chosen then is kept for this tab only,
+// and without a choice the page follows the system theme.
+let unsavedTheme = null
+const getStoredTheme = () => {
+    if (unsavedTheme) {
+        return unsavedTheme
+    }
+    try {
+        return localStorage.getItem('theme')
+    } catch {
+        return null
+    }
+}
+const setStoredTheme = theme => {
+    try {
+        localStorage.setItem('theme', theme)
+        // Stored: other tabs' changes are read from storage again.
+        unsavedTheme = null
+    } catch {
+        unsavedTheme = theme
+    }
+}
 
 export const getPreferredTheme = () => {
     const storedTheme = getStoredTheme()

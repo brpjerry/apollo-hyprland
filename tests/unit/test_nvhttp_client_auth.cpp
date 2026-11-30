@@ -8,11 +8,13 @@
 #include "../tests_common.h"
 
 // standard includes
+#include <algorithm>
 #include <atomic>
 #include <filesystem>
-#include <iterator>
 #include <fstream>
+#include <iterator>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <vector>
 
@@ -552,6 +554,365 @@ TEST_F(UnsavableClientStateTest, GrantsThatCantBeSavedAreUndone) {
 }
 
 // Bugs caught: 0, False positives: 0
+TEST_F(UnsavableClientStateTest, RemovingClientCommandsStaysInEffect) {
+  const nvhttp::cmd_list_t commands {{"first", true}, {"second", false}, {"first", true}};
+  {
+    std::ofstream out(state_file);
+    out << "{}";
+  }
+  ASSERT_TRUE(nvhttp::update_device_info(uuid, "kept", "", commands, commands, crypto::PERM::_default, true, true, false));
+  {
+    std::ofstream out(state_file);
+    out << "[1]";
+  }
+  const auto commands_of = [this](const char *key) {
+    for (const auto &client : nvhttp::get_all_clients()) {
+      if (client.at("uuid") == uuid) {
+        return client.value(key, nlohmann::json::array());
+      }
+    }
+    return nlohmann::json {};
+  };
+
+  // Adding, reordering or elevating a command grants something and is undone.
+  const nvhttp::cmd_list_t added {{"first", true}, {"second", false}, {"first", true}, {"third", false}};
+  const nvhttp::cmd_list_t reordered {{"second", false}, {"first", true}, {"first", true}};
+  const nvhttp::cmd_list_t elevated {{"first", true}, {"second", true}, {"first", true}};
+  for (const auto &edit : {added, reordered, elevated}) {
+    EXPECT_FALSE(nvhttp::update_device_info(uuid, "kept", "", edit, commands, crypto::PERM::_default, true, true, false).applied);
+    EXPECT_FALSE(nvhttp::update_device_info(uuid, "kept", "", commands, edit, crypto::PERM::_default, true, true, false).applied);
+  }
+  EXPECT_EQ(commands_of("do").size(), 3);
+
+  // Removing one of two duplicates, or dropping elevation, only takes something away and stays in effect.
+  const nvhttp::cmd_list_t removed {{"second", false}, {"first", false}};
+  const auto change = nvhttp::update_device_info(uuid, "kept", "", removed, {}, crypto::PERM::_default, true, true, false);
+  EXPECT_TRUE(change.applied);
+  EXPECT_FALSE(change.saved);
+  ASSERT_EQ(commands_of("do").size(), 2);
+  EXPECT_EQ(commands_of("do").at(1).at("elevated"), false);
+  EXPECT_TRUE(commands_of("undo").empty());
+  expect_state_file_untouched();
+}
+
+// Bugs caught: 0, False positives: 0
+TEST_F(UnsavableClientStateTest, RetryingAnUnpairRetriesItsSave) {
+  bool pending = true;
+  nvhttp::get_all_clients(&pending);
+  EXPECT_FALSE(pending);
+  ASSERT_TRUE(nvhttp::unpair_client(uuid).applied);  // in effect, not saved
+  // The client list says so, for a Web UI page loaded after the unpair.
+  nvhttp::get_all_clients(&pending);
+  EXPECT_TRUE(pending);
+
+  // Still unsavable: the retry reports it. A client that was never paired is not a retry.
+  const auto still_unsaved = nvhttp::unpair_client(uuid);
+  EXPECT_TRUE(still_unsaved.applied);
+  EXPECT_FALSE(still_unsaved.saved);
+  EXPECT_FALSE(nvhttp::unpair_client("00000000-0000-4000-8000-000000000000").applied);
+  expect_state_file_untouched();
+
+  {
+    std::ofstream out(state_file);
+    out << "{}";
+  }
+  EXPECT_TRUE(nvhttp::unpair_client(uuid));
+  // Right after the successful save (before any reset): nothing is pending, and the client is just not found.
+  nvhttp::get_all_clients(&pending);
+  EXPECT_FALSE(pending);
+  EXPECT_FALSE(nvhttp::unpair_client(uuid).applied);
+
+  // The file holds the removal.
+  nvhttp::test_support::reset_client_state();
+  nvhttp::test_support::reload_client_state();
+  ASSERT_EQ(nvhttp::get_all_clients().size(), 1);
+  EXPECT_EQ(nvhttp::get_all_clients().at(0).at("uuid"), first_uuid);
+}
+
+// The Web UI's retry must save the removal it shows as unsaved, not unpair the clients the admin kept.
+// Bugs caught: 0, False positives: 0
+TEST_F(UnsavableClientStateTest, RetryingPendingUnpairsOnlySavesThem) {
+  ASSERT_TRUE(nvhttp::unpair_client(uuid).applied);  // in effect, not saved
+  const auto still_unsaved = nvhttp::retry_pending_unpairs();
+  EXPECT_TRUE(still_unsaved.applied);
+  EXPECT_FALSE(still_unsaved.saved);
+  expect_state_file_untouched();
+
+  {
+    std::ofstream out(state_file);
+    out << "{}";
+  }
+  EXPECT_TRUE(nvhttp::retry_pending_unpairs());
+  bool pending = true;
+  ASSERT_EQ(nvhttp::get_all_clients(&pending).size(), 1);
+  EXPECT_FALSE(pending);
+
+  // A client paired since then keeps its pairing through another retry, and so does the one that was kept.
+  const auto new_uuid = nvhttp::test_support::add_client("new", other_credentials.x509, true);
+  ASSERT_FALSE(new_uuid.empty());
+  EXPECT_TRUE(nvhttp::retry_pending_unpairs());
+  EXPECT_TRUE(nvhttp::test_support::authorize_client_certificate(other_credentials.x509));
+  nvhttp::test_support::reset_client_state();
+  nvhttp::test_support::reload_client_state();
+  const auto clients = nvhttp::get_all_clients();
+  ASSERT_EQ(clients.size(), 2);
+  EXPECT_EQ(clients.at(0).at("uuid"), first_uuid);
+  EXPECT_EQ(clients.at(1).at("uuid"), new_uuid);
+}
+
+// A toggle always writes the whole state, so repeating a client's state reports whether the file holds it now.
+// Bugs caught: 0, False positives: 0
+TEST_F(UnsavableClientStateTest, RepeatingTheEnabledStateSavesIt) {
+  // The file has no pairings (here "[1]"; also what a write that failed after truncating can leave), so it doesn't
+  // hold this client: the repeat says so, even with no unsaved change of its own.
+  const auto unchanged = nvhttp::set_client_enabled(uuid, true);
+  EXPECT_TRUE(unchanged.applied);
+  EXPECT_FALSE(unchanged.saved);
+  EXPECT_TRUE(nvhttp::test_support::authorize_client_certificate(credentials.x509));
+  expect_state_file_untouched();
+
+  // Another client's unsaved disable is saved by this client's repeat once the file can be written.
+  ASSERT_FALSE(nvhttp::set_client_enabled(first_uuid, false).saved);
+  {
+    std::ofstream out(state_file);
+    out << "{}";
+  }
+  EXPECT_TRUE(nvhttp::set_client_enabled(uuid, true));
+  nvhttp::test_support::reset_client_state();
+  nvhttp::test_support::reload_client_state();
+  const auto clients = nvhttp::get_all_clients();
+  ASSERT_EQ(clients.size(), 2);
+  EXPECT_EQ(clients.at(0).at("uuid"), first_uuid);
+  EXPECT_EQ(clients.at(0).at("enabled"), false);
+}
+
+/**
+ * @brief A client's settings for these tests, with the given permissions and connect commands.
+ *
+ * @param perm Permissions.
+ * @param do_cmds Commands run when the client connects.
+ * @return The settings.
+ */
+static nvhttp::client_settings_t settings_with(const crypto::PERM perm, const nvhttp::cmd_list_t &do_cmds = {}) {
+  return {.name = "kept", .display_mode = "", .do_cmds = do_cmds, .undo_cmds = {}, .perm = perm, .enable_legacy_ordering = true, .allow_client_commands = true, .always_use_virtual_display = false};
+}
+
+// One request, one write: a permission removal beside a repeated enabled state isn't confirmed by any other write.
+// Bugs caught: 0, False positives: 0
+TEST_F(UnsavableClientStateTest, ACombinedRequestReportsItsOneSave) {
+  const auto failed_writes = nvhttp::test_support::state_writes();
+  const auto unsaved = nvhttp::update_client(uuid, settings_with(crypto::PERM::list), true);
+  EXPECT_EQ(nvhttp::test_support::state_writes(), failed_writes + 1);
+  EXPECT_FALSE(unsaved);
+  EXPECT_TRUE(unsaved.applied);
+  EXPECT_FALSE(unsaved.saved);
+  EXPECT_TRUE(unsaved.partly.empty());
+  EXPECT_EQ(nvhttp::get_all_clients().at(1).at("perm"), static_cast<std::uint32_t>(crypto::PERM::list));
+  expect_state_file_untouched();
+
+  // Once the file can be written, the same request saves both, with one write.
+  {
+    std::ofstream out(state_file);
+    out << "{}";
+  }
+  const auto writes = nvhttp::test_support::state_writes();
+  EXPECT_TRUE(nvhttp::update_client(uuid, settings_with(crypto::PERM::list), false));
+  EXPECT_EQ(nvhttp::test_support::state_writes(), writes + 1);
+  nvhttp::test_support::reset_client_state();
+  nvhttp::test_support::reload_client_state();
+  const auto client = nvhttp::get_all_clients().at(1);
+  EXPECT_EQ(client.at("perm"), static_cast<std::uint32_t>(crypto::PERM::list));
+  EXPECT_EQ(client.at("enabled"), false);
+}
+
+// When the one save fails, the grant in a request is undone and the revocation beside it stays in effect.
+// Bugs caught: 0, False positives: 0
+TEST_F(UnsavableClientStateTest, AFailedSaveUndoesGrantsAndKeepsRevocations) {
+  // A permission grant and a disable: the disable stays, the grant goes.
+  const auto disable_kept = nvhttp::update_client(uuid, settings_with(crypto::PERM::_all), false);
+  EXPECT_FALSE(disable_kept);
+  EXPECT_TRUE(disable_kept.applied);
+  EXPECT_EQ(disable_kept.partly, "The save failed: disabling the client is in effect but may be undone on restart, and the settings change was not made.");
+  EXPECT_FALSE(nvhttp::test_support::authorize_client_certificate(credentials.x509));
+  EXPECT_EQ(nvhttp::get_all_clients().at(1).at("perm"), static_cast<std::uint32_t>(crypto::PERM::_default));
+
+  // A permission removal and an enable: the removal stays, the enable goes.
+  const auto removal_kept = nvhttp::update_client(uuid, settings_with(crypto::PERM::list), true);
+  EXPECT_TRUE(removal_kept.applied);
+  EXPECT_EQ(removal_kept.partly, "The save failed: the settings change is in effect but may be undone on restart, and enabling the client was not made.");
+  EXPECT_FALSE(nvhttp::test_support::authorize_client_certificate(credentials.x509));
+  EXPECT_EQ(nvhttp::get_all_clients().at(1).at("perm"), static_cast<std::uint32_t>(crypto::PERM::list));
+
+  // Both grants: nothing stays.
+  const auto both_undone = nvhttp::update_client(uuid, settings_with(crypto::PERM::_all), true);
+  EXPECT_FALSE(both_undone.applied);
+  EXPECT_TRUE(both_undone.partly.empty());
+  expect_state_file_untouched();
+}
+
+// A grant beside the client's existing enabled state: the grant is undone and the repeat changed nothing, so the
+// request was not made, and nothing claims the enabled client is disabled.
+// Bugs caught: 0, False positives: 0
+TEST_F(UnsavableClientStateTest, AnUndoneGrantBesideARepeatedStateIsNotMade) {
+  const auto change = nvhttp::update_client(uuid, settings_with(crypto::PERM::_all), true);
+  EXPECT_FALSE(change.applied);
+  EXPECT_FALSE(change.saved);
+  EXPECT_TRUE(change.partly.empty());
+  EXPECT_TRUE(nvhttp::test_support::authorize_client_certificate(credentials.x509));
+  EXPECT_EQ(nvhttp::get_all_clients().at(1).at("perm"), static_cast<std::uint32_t>(crypto::PERM::_default));
+
+  // A repeated state alone is in effect, though its save failed.
+  const auto repeat = nvhttp::update_client(uuid, std::nullopt, true);
+  EXPECT_TRUE(repeat.applied);
+  EXPECT_FALSE(repeat.saved);
+}
+
+// A repeated disable still stops the client's streams and the app, so beside an undone grant it is what is in effect.
+// Bugs caught: 0, False positives: 0
+TEST_F(UnsavableClientStateTest, ARepeatedDisableBesideAnUndoneGrantIsInEffect) {
+  ASSERT_FALSE(nvhttp::set_client_enabled(uuid, false).saved);  // disabled, not saved
+  run_app();
+  const auto change = nvhttp::update_client(uuid, settings_with(crypto::PERM::_all), false);
+  EXPECT_TRUE(change.applied);
+  EXPECT_FALSE(change.saved);
+  EXPECT_EQ(change.partly, "The save failed: disabling the client is in effect but may be undone on restart, and the settings change was not made.");
+  EXPECT_EQ(proc::proc.running(), 0);
+  EXPECT_FALSE(nvhttp::test_support::authorize_client_certificate(credentials.x509));
+  EXPECT_EQ(nvhttp::get_all_clients().at(1).at("perm"), static_cast<std::uint32_t>(crypto::PERM::_default));
+}
+
+// The endpoint only requires the UUID: an update that requests nothing doesn't touch the file.
+// Bugs caught: 0, False positives: 0
+TEST_F(UnsavableClientStateTest, AnUpdateThatRequestsNothingSavesNothing) {
+  const auto writes = nvhttp::test_support::state_writes();
+  const auto change = nvhttp::update_client(uuid, std::nullopt, std::nullopt);
+  EXPECT_TRUE(change);
+  EXPECT_EQ(nvhttp::test_support::state_writes(), writes);
+  expect_state_file_untouched();
+}
+
+// Rebuilding the certificate store re-parses every enabled client's certificate: only a change of state needs it.
+// Bugs caught: 0, False positives: 0
+TEST_F(ClientAuthorizationTest, AnUnchangedEnabledStateDoesNotRebuildTheCertificates) {
+  const auto credentials = test_utils::certificates::generate_ca_credentials();
+  const auto uuid = nvhttp::test_support::add_client("paired", credentials.x509, true);
+  ASSERT_FALSE(uuid.empty());
+
+  const auto before = nvhttp::test_support::cert_chain_rebuilds();
+  EXPECT_TRUE(nvhttp::set_client_enabled(uuid, true));
+  EXPECT_TRUE(nvhttp::update_client(uuid, settings_with(crypto::PERM::list), true));
+  EXPECT_EQ(nvhttp::test_support::cert_chain_rebuilds(), before);
+  EXPECT_TRUE(nvhttp::set_client_enabled(uuid, false));
+  EXPECT_EQ(nvhttp::test_support::cert_chain_rebuilds(), before + 1);
+  EXPECT_FALSE(nvhttp::test_support::authorize_client_certificate(credentials.x509));
+}
+
+// The disable is in effect but not saved: repeating it must not report it saved, since a restart restores access.
+// Bugs caught: 0, False positives: 0
+TEST_F(UnsavableClientStateTest, RepeatingAnUnsavedDisableRetriesItsSave) {
+  const auto disabled = nvhttp::set_client_enabled(uuid, false);
+  ASSERT_TRUE(disabled.applied);
+  ASSERT_FALSE(disabled.saved);
+
+  const auto repeated = nvhttp::set_client_enabled(uuid, false);
+  EXPECT_TRUE(repeated.applied);
+  EXPECT_FALSE(repeated.saved);
+  expect_state_file_untouched();
+
+  // Once the file can be written, the repeat saves the disable: after a reload the client is still paired, and
+  // disabled.
+  {
+    std::ofstream out(state_file);
+    out << "{}";
+  }
+  EXPECT_TRUE(nvhttp::set_client_enabled(uuid, false));
+  nvhttp::test_support::reset_client_state();
+  nvhttp::test_support::reload_client_state();
+  const auto clients = nvhttp::get_all_clients();
+  const auto client = std::ranges::find_if(clients, [this](const auto &entry) {
+    return entry.at("uuid") == uuid;
+  });
+  ASSERT_NE(client, clients.end());
+  EXPECT_EQ(client->at("enabled"), false);
+  EXPECT_FALSE(nvhttp::test_support::authorize_client_certificate(credentials.x509));
+}
+
+// Bugs caught: 0, False positives: 0
+TEST_F(UnsavableClientStateTest, OnlyUnsavedRemovalsArePendingUnpairs) {
+  // A grant that couldn't be saved was undone: nothing is pending, and an unknown client is just not found.
+  EXPECT_FALSE(nvhttp::update_device_info(uuid, "kept", "", {}, {}, crypto::PERM::_all, true, true, false).applied);
+  bool pending = true;
+  nvhttp::get_all_clients(&pending);
+  EXPECT_FALSE(pending);
+  EXPECT_FALSE(nvhttp::unpair_client("00000000-0000-4000-8000-000000000000").applied);
+
+  // Unpairing everyone leaves each of them pending.
+  EXPECT_FALSE(nvhttp::erase_all_clients().saved);
+  nvhttp::get_all_clients(&pending);
+  EXPECT_TRUE(pending);
+  const auto retried = nvhttp::unpair_client(first_uuid);
+  EXPECT_TRUE(retried.applied);
+  EXPECT_FALSE(retried.saved);
+  expect_state_file_untouched();
+}
+
+// Bugs caught: 0, False positives: 0
+TEST_F(ClientAuthorizationTest, InaccessibleStateDirectoryIsAFailedSave) {
+  const auto credentials = test_utils::certificates::generate_ca_credentials();
+  const auto uuid = nvhttp::test_support::add_client("paired", credentials.x509, true);
+  ASSERT_FALSE(uuid.empty());
+
+  // A state file whose directory can't be searched: checking for it fails rather than finding nothing.
+  const auto locked_dir = fs::path {SUNSHINE_TEST_BIN_DIR} / "client_authorization_locked";
+  std::error_code ignored;
+  fs::remove_all(locked_dir, ignored);
+  fs::create_directories(locked_dir);
+  config::nvhttp.file_state = (locked_dir / "state.json").string();
+  fs::permissions(locked_dir, fs::perms::none);
+  std::error_code probe_error;
+  std::ignore = fs::exists(config::nvhttp.file_state, probe_error);
+  if (!probe_error) {
+    fs::permissions(locked_dir, fs::perms::owner_all);
+    fs::remove_all(locked_dir, ignored);
+    GTEST_SKIP() << "Directory permissions are not enforced here (running as root?)";
+  }
+
+  nvhttp::client_change_t change;
+  EXPECT_NO_THROW(change = nvhttp::unpair_client(uuid));
+  EXPECT_TRUE(change.applied);
+  EXPECT_FALSE(change.saved);
+  EXPECT_FALSE(nvhttp::test_support::authorize_client_certificate(credentials.x509));
+  EXPECT_NO_THROW(change = nvhttp::erase_all_clients());
+  EXPECT_FALSE(change.saved);
+
+  fs::permissions(locked_dir, fs::perms::owner_all);
+  fs::remove_all(locked_dir, ignored);
+}
+
+// Bugs caught: 0, False positives: 0
+TEST_F(ClientAuthorizationTest, FreshStateNeverWritesTheStateFile) {
+  const std::string persistent = R"({"root":{"uniqueid":"kept","named_devices":[]},"credentials":"kept"})";
+  {
+    std::ofstream out(state_file);
+    out << persistent;
+  }
+  config::sunshine.flags[config::flag::FRESH_STATE] = true;
+
+  // A temporary client pairs, is edited, disabled and unpaired without touching the persistent pairings.
+  const auto credentials = test_utils::certificates::generate_ca_credentials();
+  const auto uuid = nvhttp::test_support::add_client("temporary", credentials.x509, true);
+  ASSERT_FALSE(uuid.empty());
+  EXPECT_TRUE(nvhttp::update_device_info(uuid, "renamed", "", {}, {}, crypto::PERM::_all, true, true, false));
+  EXPECT_TRUE(nvhttp::set_client_enabled(uuid, false));
+  EXPECT_TRUE(nvhttp::set_client_enabled(uuid, true));
+  EXPECT_TRUE(nvhttp::unpair_client(uuid));
+  EXPECT_TRUE(nvhttp::erase_all_clients());
+
+  std::ifstream in(state_file);
+  EXPECT_EQ(std::string(std::istreambuf_iterator<char>(in), {}), persistent);
+}
+
+// Bugs caught: 0, False positives: 0
 TEST_F(ClientAuthorizationTest, NonObjectStateFileDoesNotStopStartup) {
   for (const auto *contents : {"[1]", "null", "42"}) {
     SCOPED_TRACE(contents);
@@ -564,6 +925,22 @@ TEST_F(ClientAuthorizationTest, NonObjectStateFileDoesNotStopStartup) {
     std::ifstream in(state_file);
     EXPECT_EQ(std::string(std::istreambuf_iterator<char>(in), {}), contents);
   }
+}
+
+// Names are saved exactly as stored: clients are identified by UUID, so names may repeat or carry any qualifier.
+// Bugs caught: 0, False positives: 0
+TEST_F(ClientAuthorizationTest, SavingKeepsNamesAsTheyAre) {
+  const std::vector<std::string> stored {"Phone (work)", "Phone", "Phone (2)", "Phone (work)", "Phone (1)", "Phone"};
+  for (const auto &name : stored) {
+    ASSERT_FALSE(nvhttp::test_support::add_client(name, test_utils::certificates::generate_ca_credentials(name).x509, true).empty());
+  }
+  nvhttp::test_support::reset_client_state();
+  nvhttp::test_support::reload_client_state();
+  std::vector<std::string> names;
+  for (const auto &client : nvhttp::get_all_clients()) {
+    names.push_back(client.at("name"));
+  }
+  EXPECT_EQ(names, stored);
 }
 
 // Bugs caught: 0, False positives: 0
