@@ -334,10 +334,11 @@ namespace hyprland {
     }
 
     // A fresh session state for the entry: remembered settings, this session's scale factor, not isolated yet.
-    // `keep_settings`: the entry's settings are newer than the file (learned, but the file could not be written).
-    const auto start_session = [&](owned_t &entry, bool keep_settings = false) {
+    const auto start_session = [&](owned_t &entry) {
       entry.identity = identity;
-      if (!keep_settings) {
+      // Settings the file could not take yet are newer than the file; otherwise the file has the latest (it may have
+      // been edited between sessions).
+      if (!entry.settings_dirty) {
         entry.settings = store_.load(name);
       }
       entry.settings.client_name = client_name;
@@ -361,13 +362,11 @@ namespace hyprland {
     if (auto it = owned_.find(name); exists && it != owned_.end()) {
       // Created by this process and still there (e.g. a second launch for the same identity): reuse it.
       BOOST_LOG(info) << "Hyprland virtual display: reusing "sv << name << " for "sv << client_name;
-      const bool ended = it->second.ended;
-      if (ended) {
-        // The ended session's removal did not get as far as saving what the user changed: do it now, and keep it for
-        // this session even if the file cannot be written.
+      if (it->second.ended) {
+        // The ended session's removal did not get as far as saving what the user changed: do it now.
         learn_locked(name, it->second, *monitor);
       }
-      start_session(it->second, ended);
+      start_session(it->second);
       const auto rule = rule_for_locked(name, it->second, mode, std::nullopt);
       if (!apply_rule_locked(it->second, rule, mode)) {
         BOOST_LOG(error) << "Hyprland virtual display: "sv << name << " did not take mode "sv << *rule.mode;
@@ -672,12 +671,14 @@ namespace hyprland {
       return;
     }
     const auto learned = learn_settings(entry.settings, *entry.baseline, now, entry.isolated, entry.scale_percent, entry.workspace);
-    if (learned == entry.settings) {
+    // Unchanged, and already in the file (an earlier write that failed is retried).
+    if (learned == entry.settings && !entry.settings_dirty) {
       return;
     }
     BOOST_LOG(info) << "Hyprland virtual display: remembering "sv << name << " settings "sv << settings_to_json(learned).dump()
                     << " (was "sv << settings_to_json(entry.settings).dump() << ')';
-    if (!store_.save(name, learned)) {
+    entry.settings_dirty = !store_.save(name, learned);
+    if (entry.settings_dirty) {
       BOOST_LOG(warning) << "Hyprland virtual display: cannot save settings to "sv << store_.path().string();
     }
     // Rules built later in this session (set_hdr) must carry the user's changes rather than undo them.
@@ -1154,8 +1155,15 @@ namespace hyprland {
       pending_owner_releases_.insert(name);
       return;
     }
-    if (auto owner = read_owner(name); owner && owner->pid == ::getpid() && !remove_owner_file(name)) {
-      // Retried by the next cleanup_stale(), like a release that could not lock.
+    // Retried by the next cleanup_stale(), like a release that could not lock: one that could not delete the file,
+    // and one that could not read it (unless it is gone).
+    const auto owner = read_owner(name);
+    if (!owner) {
+      std::error_code ec;
+      if (std::filesystem::exists(options_.state_dir / name, ec) || ec) {
+        pending_owner_releases_.insert(name);
+      }
+    } else if (owner->pid == ::getpid() && !remove_owner_file(name)) {
       pending_owner_releases_.insert(name);
     }
   }

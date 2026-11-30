@@ -249,7 +249,8 @@ namespace hyprland {
     struct owned_t {
       uuid_util::uuid_t identity;
       monitor_rule_t rule;  ///< The rule last applied, re-applied after a config reload.
-      display_settings_t settings;  ///< Remembered settings, as loaded at create().
+      display_settings_t settings;  ///< Remembered settings for this output (loaded at create(), then learned).
+      bool settings_dirty = false;  ///< Learned settings the settings file could not take yet.
       int scale_percent = 100;  ///< The session's scale factor.
       bool isolated = false;
       std::optional<monitor_info_t> baseline;  ///< The output right after Apollo last applied its rule.

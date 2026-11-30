@@ -1060,6 +1060,29 @@ TEST(HyprlandVdisplayTest, ReusingAnEndedOutputKeepsWhatTheUserChanged) {
   EXPECT_TRUE(vd.remove(client_identity()));
 }
 
+// Bugs caught: 0, False positives: 0
+TEST(HyprlandVdisplayTest, ReusingAnEndedOutputReadsSettingsEditedSinceItEnded) {
+  // Nothing changed on the output this time, so nothing waits to be saved: the file, edited by hand between the
+  // sessions, has the settings to use.
+  fake_hyprland_t hypr;
+  hyprland::vdisplay_t vd {hypr.options()};
+  ASSERT_EQ(vd.init(), status_e::ok);
+  hypr.wait_for_listener();
+  ASSERT_EQ(vd.create(client_identity(), "Living Room", {2560, 1600, 120000}), client_output);
+  hypr.monitors_fail = true;
+  EXPECT_FALSE(vd.remove(client_identity()));
+  hypr.monitors_fail = false;
+
+  hyprland::display_settings_t edited;
+  edited.scale = 2.0;
+  ASSERT_TRUE(hyprland::display_settings_store_t {hypr.settings_file()}.save(client_output, edited));
+  ASSERT_EQ(vd.create(client_identity(), "Living Room", {2560, 1600, 120000}), client_output);
+  auto m = hypr.monitor(client_output);
+  ASSERT_TRUE(m);
+  EXPECT_DOUBLE_EQ(m->scale, 2.0);
+  EXPECT_TRUE(vd.remove(client_identity()));
+}
+
 // Bugs caught: 1, False positives: 0
 TEST(HyprlandVdisplayTest, ReusingAnEndedOutputKeepsWhatTheUserChangedEvenIfItCannotBeSaved) {
   // As above, with a settings file that cannot be written (a directory in its place): the scale the user set must not
@@ -1094,27 +1117,38 @@ TEST(HyprlandVdisplayTest, OwnerFileThatCouldNotBeDeletedIsReleasedLater) {
 
   // The state directory does not allow deleting while the display goes: its claim would keep the name taken.
   fs::permissions(hypr.state_dir(), fs::perms::owner_read | fs::perms::owner_exec);
-  {
-    // Root, or CAP_DAC_OVERRIDE, deletes anyway: then there is nothing to test.
-    const auto probe = hypr.state_dir() / "probe";
-    std::error_code ec;
+  // Root, or CAP_DAC_OVERRIDE, deletes anyway: then there is nothing to test. A denied delete leaves things as needed.
+  if (std::error_code ec; fs::remove(hypr.state_dir() / client_output, ec)) {
     fs::permissions(hypr.state_dir(), fs::perms::owner_all);
-    std::ofstream {probe} << "x";
-    fs::permissions(hypr.state_dir(), fs::perms::owner_read | fs::perms::owner_exec);
-    const bool can_delete = fs::remove(probe, ec);
-    if (can_delete) {
-      fs::permissions(hypr.state_dir(), fs::perms::owner_all);
-      GTEST_SKIP() << "this process can delete from a read-only directory";
-    }
-    fs::permissions(hypr.state_dir(), fs::perms::owner_all);
-    fs::remove(probe, ec);
-    fs::permissions(hypr.state_dir(), fs::perms::owner_read | fs::perms::owner_exec);
+    GTEST_SKIP() << "this process can delete from a read-only directory";
   }
   EXPECT_TRUE(vd.remove(client_identity()));
   fs::permissions(hypr.state_dir(), fs::perms::owner_all);
   EXPECT_EQ(owner_pid(hypr.state_dir() / client_output), ::getpid());
   vd.cleanup_stale(true);
   EXPECT_FALSE(fs::exists(hypr.state_dir() / client_output));
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(HyprlandVdisplayTest, OwnerFileThatCouldNotBeReadIsReleasedLater) {
+  fake_hyprland_t hypr;
+  hyprland::vdisplay_t vd {hypr.options()};
+  ASSERT_EQ(vd.init(), status_e::ok);
+  hypr.wait_for_listener();
+  ASSERT_EQ(vd.create(client_identity(), "Living Room", {1280, 720, 60000}), client_output);
+
+  // The owner file cannot be read while the display goes: whose it is is not known, so it stays for now.
+  const auto owner_file = hypr.state_dir() / client_output;
+  fs::permissions(owner_file, fs::perms::none);
+  if (std::ifstream {owner_file}) {
+    fs::permissions(owner_file, fs::perms::owner_read | fs::perms::owner_write);
+    GTEST_SKIP() << "this process can read a file without permissions";
+  }
+  EXPECT_TRUE(vd.remove(client_identity()));
+  fs::permissions(owner_file, fs::perms::owner_read | fs::perms::owner_write);
+  EXPECT_TRUE(fs::exists(owner_file));
+  vd.cleanup_stale(true);
+  EXPECT_FALSE(fs::exists(owner_file));
 }
 
 // Bugs caught: 0, False positives: 0
