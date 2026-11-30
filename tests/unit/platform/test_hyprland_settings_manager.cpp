@@ -662,6 +662,29 @@ TEST(HyprlandSettingsManagerTest, LostLayoutReplyDoesNotUndoASettledApply) {
 }
 
 // Bugs caught: 0, False positives: 0
+TEST(HyprlandSettingsManagerTest, ApplyAfterAnUnreachableRollbackRestoresTheSavedWorkspace) {
+  // DP-3's workspaces went to HDMI-A-1, showing it the wrong one; putting it back fails, and the rollback then finds
+  // Hyprland not answering at all. The next apply must still bring back workspace 2.
+  auto c = desk();
+  c->steal_active = true;
+  c->on_rule = [&](const monitor_rule_t &rule) {
+    if (rule.disabled == true) {
+      c->layouts_until_failure = 1;
+      c->refuse_dispatch = true;
+    }
+  };
+  auto p = std::make_shared<memory_persistence_t>();
+  settings_manager_t m {c, p, fast()};
+  ASSERT_EQ(m.applySettings(cfg("HDMI-A-1", Prep::EnsureOnlyDisplay)), ApplyResult::ApiTemporarilyUnavailable);
+  ASSERT_NE(out(*c, "HDMI-A-1").active_workspace, "2");
+
+  c->on_rule = nullptr;
+  c->refuse_dispatch = false;
+  ASSERT_EQ(m.applySettings(cfg("HDMI-A-1", Prep::EnsureOnlyDisplay)), ApplyResult::Ok);
+  EXPECT_EQ(out(*c, "HDMI-A-1").active_workspace, "2");
+}
+
+// Bugs caught: 0, False positives: 0
 TEST(HyprlandSettingsManagerTest, UnreachableRevertRetryKeepsTheUsersWorkspace) {
   // After the revert that only missed the unplugged DP-3, a retry finds Hyprland not answering: it changed nothing,
   // so what HDMI-A-1 shows afterwards is still the user's.
@@ -676,6 +699,10 @@ TEST(HyprlandSettingsManagerTest, UnreachableRevertRetryKeepsTheUsersWorkspace) 
   c->reachable = false;
   ASSERT_EQ(m.revertSettings(), RevertResult::ApiTemporarilyUnavailable);
   c->reachable = true;
+  // Monitors listed but not the workspaces: the retry stops before sending anything, which changes nothing either.
+  c->workspaces_unlisted = true;
+  ASSERT_EQ(m.revertSettings(), RevertResult::ApiTemporarilyUnavailable);
+  c->workspaces_unlisted = false;
 
   c->show_workspace("HDMI-A-1", "3");
   ASSERT_EQ(m.applySettings(cfg("HDMI-A-1", Prep::EnsureOnlyDisplay)), ApplyResult::Ok);

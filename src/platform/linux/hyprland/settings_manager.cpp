@@ -1121,13 +1121,14 @@ namespace hyprland::dd {
     return ApplyResult::Ok;
   }
 
-  RevertResult settings_manager_t::revert(bool log_nothing_to_do) {
+  RevertResult settings_manager_t::revert(bool teardown) {
     revert_reached_ = false;
-    const auto result = revert_steps(log_nothing_to_do);
-    // A revert that could not even read the layout changed nothing: what the monitors show is as before.
+    const auto result = revert_steps(teardown);
+    // A teardown retry that changed nothing leaves what the monitors show as it was. A failed apply's rollback may
+    // follow an apply that already displaced a workspace, whether or not the rollback got as far as changing anything.
     if (result == RevertResult::Ok) {
       revert_incomplete_ = false;
-    } else if (revert_reached_) {
+    } else if (!teardown || revert_reached_) {
       revert_incomplete_ = state_.has_value();
     }
     return result;
@@ -1145,13 +1146,13 @@ namespace hyprland::dd {
       BOOST_LOG(warning) << "Hyprland display device: Hyprland is not reachable, cannot revert yet"sv;
       return RevertResult::ApiTemporarilyUnavailable;
     }
-    revert_reached_ = true;
     const state_t state = *state_;
     BOOST_LOG(info) << "Hyprland display device: reverting the display settings"sv;
 
     std::map<std::string, touched_t> pending;
     const auto plan = plan_revert(state, *current, pending);
     std::string failure;
+    revert_reached_ = revert_reached_ || !plan.empty();
     if (const auto failed = execute(plan, *current, failure); failed != failure_e::none) {
       BOOST_LOG(error) << "Hyprland display device: reverting failed: "sv << failure;
       return revert_result(failed);
@@ -1177,6 +1178,7 @@ namespace hyprland::dd {
       }
       if (!positions.empty()) {
         // Keep the saved state on failure: the layout is not back yet.
+        revert_reached_ = true;
         if (const auto failed = execute(positions, *after, failure); failed != failure_e::none) {
           BOOST_LOG(error) << "Hyprland display device: cannot restore the monitor positions: "sv << failure;
           return revert_result(failed);
@@ -1209,6 +1211,7 @@ namespace hyprland::dd {
       for (const auto &w : state.workspaces) {
         const auto *ws = after->find_workspace(w.name);
         if (w.monitor == name && w.name != s->active_workspace && ws && ws->monitor != name) {
+          revert_reached_ = true;
           if (!compositor_->show_workspace(name, w.name)) {
             return dispatch_failed(std::format("move workspace {} back to {}", w.name, name));
           }
@@ -1218,6 +1221,7 @@ namespace hyprland::dd {
       // Disabling the monitor destroys its active workspace if it was empty; showing it creates it again.
       const auto *active = after->find_workspace(s->active_workspace);
       if (!s->active_workspace.empty() && (moved || !active || active->monitor != name || now->active_workspace != s->active_workspace)) {
+        revert_reached_ = true;
         if (!compositor_->show_workspace(name, s->active_workspace)) {
           return dispatch_failed(std::format("show workspace {} on {}", s->active_workspace, name));
         }
@@ -1225,8 +1229,11 @@ namespace hyprland::dd {
     }
     if (state.focus_changed && !state.focused.empty()) {
       const auto *f = after->find(state.focused);
-      if (f && f->enabled && !f->focused && !compositor_->focus_monitor(state.focused)) {
-        return dispatch_failed("focus " + state.focused);
+      if (f && f->enabled && !f->focused) {
+        revert_reached_ = true;
+        if (!compositor_->focus_monitor(state.focused)) {
+          return dispatch_failed("focus " + state.focused);
+        }
       }
     }
 

@@ -374,8 +374,9 @@ namespace hyprland::dd {
     /// `settled`, if given, receives the layout that showed the plan done.
     failure_e execute(const plan_t &plan, const layout_t &current, std::string &failure, layout_t *settled = nullptr);
     std::optional<layout_t> wait_for(const plan_t &plan, std::string &failure, failure_e &kind);
-    /// revert_steps(), remembering whether it left the layout half restored (revert_incomplete_).
-    RevertResult revert(bool log_nothing_to_do);
+    /// revert_steps(), remembering whether it left the layout half restored (revert_incomplete_). `teardown`: the
+    /// end of a stream (revertSettings()), as opposed to undoing a failed apply; it also logs when nothing is saved.
+    RevertResult revert(bool teardown);
     RevertResult revert_steps(bool log_nothing_to_do);
 
     std::shared_ptr<compositor_t> compositor_;
@@ -385,7 +386,7 @@ namespace hyprland::dd {
     /// The last revert stopped part way: the layout is partly the stream's, and the next apply must not take it for
     /// the user's (the target's workspace comes from the saved state then).
     bool revert_incomplete_ = false;
-    bool revert_reached_ = false;  ///< The current revert_steps() got a layout (and so may have changed something).
+    bool revert_reached_ = false;  ///< The current revert_steps() sent Hyprland something that changes the layout.
   };
 
   /**
