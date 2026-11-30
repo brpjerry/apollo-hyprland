@@ -698,21 +698,33 @@ namespace platf {
       // (proc::resolve_launch() did so already for commands it prepared), failing before elevation if it is not
       // there. The launchers: in Apollo's own PATH.
       if (auto words = command::split(line); words && !command::is_url(words->front()) && !boost::filesystem::path {words->front()}.has_parent_path()) {
-        bp::environment system_env;
-        system_env["PATH"] = command::elevated_search_path;
-        const auto program = find_in_path(words->front(), system_env, "/");
+        const auto program = command::find_elevated_program(words->front());
         if (program.empty()) {
           BOOST_LOG(error) << "Couldn't find ["sv << words->front() << "] for an elevated command in "sv << command::elevated_search_path
                            << "; give its full path"sv;
           ec = std::make_error_code(std::errc::no_such_file_or_directory);
           return bp::child();
         }
-        words->front() = program.string();
+        words->front() = program;
         line = command::to_string(*words);
       }
-      const bp::environment apollo_env = boost::this_process::environment();
+      // Only the absolute directories of Apollo's PATH: a relative one would be relative to whatever directory the
+      // lookup started from.
+      bp::environment apollo_path;
+      {
+        std::string dirs;
+        const auto own = boost::this_process::environment();
+        if (const auto path_var = own.find("PATH"); path_var != own.end()) {
+          for (const auto &dir : path_var->to_vector()) {
+            if (boost::filesystem::path {dir}.is_absolute()) {
+              dirs += (dirs.empty() ? "" : ":") + dir;
+            }
+          }
+        }
+        apollo_path["PATH"] = dirs;
+      }
       for (auto *launcher : {&options.pkexec, &options.sudo}) {
-        if (const auto path = find_in_path(*launcher, apollo_env, "/"); !path.empty()) {
+        if (const auto path = find_in_path(*launcher, apollo_path, "/"); !path.empty()) {
           *launcher = path.string();
         }
       }
@@ -743,6 +755,14 @@ namespace platf {
       BOOST_LOG(error) << "Couldn't prepare command ["sv << cmd << ']';
       ec = std::make_error_code(std::errc::invalid_argument);
       return bp::child();
+    }
+    // The launcher this method runs: a miss must not leave a bare name for the terminal, or the child, to look up.
+    if (elevated && !plan->url) {
+      if (const auto &needed = options.elevation == command::elevation_e::pkexec ? options.pkexec : options.sudo; !boost::filesystem::path {needed}.has_parent_path()) {
+        BOOST_LOG(error) << "Couldn't find ["sv << needed << "] in Apollo's PATH to run elevated command ["sv << cmd << ']';
+        ec = std::make_error_code(std::errc::no_such_file_or_directory);
+        return bp::child();
+      }
     }
     if (plan->url || elevated) {
       BOOST_LOG(info) << (plan->url ? "Opening URL: "sv : "Running elevated: "sv) << command::to_string(plan->argv);

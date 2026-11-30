@@ -10,6 +10,8 @@
 #include <array>
 #include <cctype>
 #include <filesystem>
+#include <ranges>
+#include <system_error>
 #include <utility>
 
 namespace platf::command {
@@ -101,6 +103,17 @@ namespace platf::command {
       return std::nullopt;
     }
     return words;
+  }
+
+  std::string find_elevated_program(const std::string &name) {
+    for (const auto dir : std::views::split(std::string_view {elevated_search_path}, ':')) {
+      const auto candidate = std::filesystem::path {std::string_view {dir.begin(), dir.end()}} / name;
+      std::error_code ec;
+      if (std::filesystem::is_regular_file(candidate, ec)) {
+        return candidate.string();
+      }
+    }
+    return {};
   }
 
   elevation_e parse_elevation(std::string_view value) {

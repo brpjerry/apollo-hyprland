@@ -348,6 +348,15 @@ TEST(LinuxCommandTest, ElevationNeverUsesTheAppsPath) {
 }
 
 // Bugs caught: 0, False positives: 0
+TEST(LinuxCommandTest, TerminalElevationWithoutSudoDoesNotStartTheTerminal) {
+  // Apollo cannot find sudo: the terminal must not get a bare `sudo` to look up in the app's PATH.
+  fake_tools_t tools {"terminal"};
+  fs::remove(tools.bin / "sudo");
+  EXPECT_EQ(tools.run(true, "/bin/sh -c 'exit 0'", "/"), -1);
+  EXPECT_FALSE(fs::exists(tools.log));
+}
+
+// Bugs caught: 0, False positives: 0
 TEST(LinuxCommandTest, RunCommandReportsDenial) {
   fake_tools_t tools {"pkexec"};
   EXPECT_EQ(tools.run(true, "/bin/sh -c 'exit 0'", "/", {{"FAKE_DENY", "1"}}), platf::command::exit_auth_denied);

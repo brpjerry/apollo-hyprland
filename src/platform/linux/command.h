@@ -30,6 +30,15 @@ namespace platf::command {
    */
   constexpr const char *elevated_search_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
+  /**
+   * @brief Find an elevated command's program in elevated_search_path.
+   *
+   * Any regular file counts, also one only root may execute: Apollo's own execute permission says nothing about root's.
+   * @param name The program name, without a directory.
+   * @return Its path, or empty if no directory has it.
+   */
+  std::string find_elevated_program(const std::string &name);
+
   enum class elevation_e {
     pkexec,  ///< `pkexec`: authorization through the polkit agent.
     sudo,  ///< `sudo -n`: never prompts; needs a sudoers rule without a password.

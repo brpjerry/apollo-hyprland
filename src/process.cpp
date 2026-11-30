@@ -234,16 +234,21 @@ namespace proc {
     std::filesystem::path found;
     if (program.has_parent_path()) {
       found = program.is_absolute() ? program : base / program;
-    } else {
+    } else if (elevated) {
       // Root never runs a program the app's PATH chose: an elevated command is looked up in the system's directories,
       // as sudo's secure_path and pkexec would.
+      found = platf::command::find_elevated_program(program.string());
+      if (found.empty()) {
+        BOOST_LOG(error) << "Unable to find executable ["sv << program.string() << "] for an elevated command in "sv
+                         << platf::command::elevated_search_path << "; give its full path"sv;
+        return launch;
+      }
+    } else {
       std::vector<std::string> entries;
-      const auto path_var = env.find("PATH");
-      if (!elevated && path_var != env.end()) {
+      if (const auto path_var = env.find("PATH"); path_var != env.end()) {
         entries = path_var->to_vector();
       } else {
-        const std::string_view list = elevated ? platf::command::elevated_search_path : platf::command::default_search_path;
-        for (const auto dir : std::views::split(list, ':')) {
+        for (const auto dir : std::views::split(std::string_view {platf::command::default_search_path}, ':')) {
           entries.emplace_back(dir.begin(), dir.end());
         }
       }
@@ -256,12 +261,7 @@ namespace proc {
       // POSIX, which throws when an LC_* variable names a locale that is not installed.
       found = boost::process::v1::search_path(program.string(), dirs).string();
       if (found.empty()) {
-        if (elevated) {
-          BOOST_LOG(error) << "Unable to find executable ["sv << program.string() << "] for an elevated command in "sv
-                           << platf::command::elevated_search_path << "; give its full path"sv;
-        } else {
-          BOOST_LOG(error) << "Unable to find executable ["sv << program.string() << "]. Is it in your PATH?"sv;
-        }
+        BOOST_LOG(error) << "Unable to find executable ["sv << program.string() << "]. Is it in your PATH?"sv;
         return launch;
       }
     }
