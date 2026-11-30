@@ -90,7 +90,12 @@ done
 # Without STREAM_OUTPUT, another session's output appearing after the preflight check could have been taken for this
 # stream's; by the time the client window has focus this stream's output is there, so two of them are ambiguous.
 check_one_stream_output() {
-  [[ -n "${STREAM_OUTPUT:-}" ]] && return 0
+  if [[ -n "${STREAM_OUTPUT:-}" ]]; then
+    # Named, so not ambiguous; but it must still be there.
+    hypr -j monitors | jq -e --arg n "$vout" 'any(.[]; .name == $n)' >/dev/null ||
+      { log "the stream output $vout went away before the stream settled"; exit 1; }
+    return 0
+  fi
   local outputs
   outputs="$(hypr -j monitors | jq -r "$stream_outputs | join(\" \")")"
   [[ "$outputs" == "$vout" ]] || { log "Apollo outputs changed to [$outputs] after picking $vout; set STREAM_OUTPUT"; exit 1; }
