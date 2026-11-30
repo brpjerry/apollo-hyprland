@@ -15,6 +15,7 @@
 #include <iostream>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -325,10 +326,14 @@ namespace nvhttp {
       {
         nlohmann::json named_cert_node = nlohmann::json::object();
         std::string base_name = named_cert_p->name;
-        // Remove any pending id suffix (e.g., " (2)") if present.
-        size_t pos = base_name.find(" (");
-        if (pos != std::string::npos) {
-          base_name = base_name.substr(0, pos);
+        // Remove a duplicate number this writer added (" (2)"), but no other parentheses: "Phone (work)" stays.
+        if (const auto pos = base_name.rfind(" ("); pos != std::string::npos && base_name.ends_with(')')) {
+          const auto digits = std::string_view {base_name}.substr(pos + 2, base_name.size() - pos - 3);
+          if (!digits.empty() && std::ranges::all_of(digits, [](const char c) {
+                return c >= '0' && c <= '9';
+              })) {
+            base_name.resize(pos);
+          }
         }
         int count = name_counts[base_name]++;
         std::string final_name = base_name;

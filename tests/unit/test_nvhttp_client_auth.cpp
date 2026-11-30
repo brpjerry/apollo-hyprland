@@ -927,6 +927,21 @@ TEST_F(ClientAuthorizationTest, NonObjectStateFileDoesNotStopStartup) {
   }
 }
 
+// The writer numbers clients that share a name, and only takes off the numbers it added: other parentheses stay.
+// Bugs caught: 0, False positives: 0
+TEST_F(ClientAuthorizationTest, SavingKeepsParenthesesInNames) {
+  for (const auto *name : {"Phone (work)", "Phone", "Phone (2)", "Phone (work)"}) {
+    ASSERT_FALSE(nvhttp::test_support::add_client(name, test_utils::certificates::generate_ca_credentials(name).x509, true).empty());
+  }
+  nvhttp::test_support::reset_client_state();
+  nvhttp::test_support::reload_client_state();
+  std::vector<std::string> names;
+  for (const auto &client : nvhttp::get_all_clients()) {
+    names.push_back(client.at("name"));
+  }
+  EXPECT_EQ(names, (std::vector<std::string> {"Phone (work)", "Phone", "Phone (2)", "Phone (work) (2)"}));
+}
+
 // Bugs caught: 0, False positives: 0
 TEST_F(ClientAuthorizationTest, InvalidUtf8DeviceNameStillPairsAndSaves) {
   const auto credentials = test_utils::certificates::generate_ca_credentials();

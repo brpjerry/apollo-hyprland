@@ -2542,24 +2542,36 @@ TEST_F(ConfigHttpTest, AClientStoredWithoutAUuidGetsOneAndCanBeDisabled) {
   config::nvhttp.file_state = state_file.string();
   config::sunshine.flags[config::flag::FRESH_STATE] = false;
   const auto credentials = crypto::gen_creds("Sunshine Unnamed Client", 2048);
+  const auto other_credentials = crypto::gen_creds("Sunshine Work Client", 2048);
+  const auto perm = static_cast<std::uint32_t>(crypto::PERM::_default);
   {
     std::ofstream out(state_file);
-    out << json {{"root", {{"uniqueid", "0123abcd-0000-4000-8000-000000000001"}, {"named_devices", json::array({json {{"name", "Old phone"}, {"cert", credentials.x509}, {"uuid", ""}, {"perm", static_cast<std::uint32_t>(crypto::PERM::_default)}}})}}}}.dump();
+    out << json {
+      {"root",
+       {{"uniqueid", "0123abcd-0000-4000-8000-000000000001"},
+        {"named_devices",
+         json::array({
+           json {{"name", "Old phone"}, {"cert", credentials.x509}, {"uuid", ""}, {"perm", perm}},
+           json {{"name", "Phone (work)"}, {"cert", other_credentials.x509}, {"uuid", "0123abcd-0000-4000-8000-000000000002"}, {"perm", perm}},
+         })}}}
+    }.dump();
   }
   nvhttp::test_support::reset_client_state();
   nvhttp::test_support::reload_client_state();
 
   const auto clients = nvhttp::get_all_clients();
-  ASSERT_EQ(clients.size(), 1U);
+  ASSERT_EQ(clients.size(), 2U);
   const auto uuid = clients.at(0).at("uuid").get<std::string>();
   EXPECT_FALSE(uuid.empty());
   EXPECT_EQ(clients.at(0).at("name"), "Old phone");
-  EXPECT_EQ(clients.at(0).at("perm"), static_cast<std::uint32_t>(crypto::PERM::_default));
+  EXPECT_EQ(clients.at(0).at("perm"), perm);
   EXPECT_EQ(nvhttp::get_cert_by_uuid(uuid), credentials.x509);
   {
-    // The new UUID is saved, so it stays the same across restarts.
+    // The new UUID is saved, so it stays the same across restarts, and that save keeps the other client's name.
     std::ifstream in(state_file);
-    EXPECT_EQ(json::parse(in).at("root").at("named_devices").at(0).at("uuid"), uuid);
+    const auto stored = json::parse(in).at("root").at("named_devices");
+    EXPECT_EQ(stored.at(0).at("uuid"), uuid);
+    EXPECT_EQ(stored.at(1).at("name"), "Phone (work)");
   }
 
   const auto response = client->request("POST", "/api/clients/update", json {{"uuid", uuid}, {"enabled", false}}.dump(), authenticated_json_headers());
