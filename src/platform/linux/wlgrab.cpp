@@ -547,6 +547,11 @@ namespace wl {
         return platf::capture_e::capture_error;
       }
 
+      // No copy completed (e.g. a failed DMA-BUF attempt whose SHM offer can't be used): reopen without counting a frame.
+      if (dmabuf.status == dmabuf_t::REINIT) {
+        return platf::capture_e::reinit;
+      }
+
       auto current_frame = dmabuf.current_frame;
       ++stats.frames_captured;
 
@@ -554,10 +559,7 @@ namespace wl {
       next_request = next_damage_request(next_request, frame_time, delay);
       have_frame = true;
 
-      if (
-        dmabuf.status == dmabuf_t::REINIT ||
-        capture_needs_reinit(current_frame->sd.width, current_frame->sd.height, width, height, monitor->viewport.transform, transform)
-      ) {
+      if (capture_needs_reinit(current_frame->sd.width, current_frame->sd.height, width, height, monitor->viewport.transform, transform)) {
         return platf::capture_e::reinit;
       }
 

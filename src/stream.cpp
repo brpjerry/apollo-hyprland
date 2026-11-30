@@ -1008,6 +1008,15 @@ namespace stream {
     }
   }  // namespace fec
 
+  std::optional<std::pair<std::int64_t, std::int64_t>> parse_ref_frame_invalidation(std::string_view payload) {
+    std::int64_t frames[2];
+    if (payload.size() < sizeof(frames)) {
+      return std::nullopt;
+    }
+    std::memcpy(frames, payload.data(), sizeof(frames));
+    return std::pair {util::endian::little(frames[0]), util::endian::little(frames[1])};
+  }
+
   std::pair<std::int64_t, std::int64_t> merge_ref_frame_invalidation(const std::optional<std::pair<std::int64_t, std::int64_t>> &pending, std::pair<std::int64_t, std::int64_t> report) {
     // A reversed range can't be invalidated, and merged it would look valid. Kept as it is, the encoder answers it
     // with an IDR frame, which covers the other report's loss too.
@@ -1321,9 +1330,13 @@ namespace stream {
     });
 
     server->map(packetTypes[IDX_INVALIDATE_REF_FRAMES], [&](session_t *session, const std::string_view &payload) {
-      auto frames = (std::int64_t *) payload.data();
-      auto firstFrame = frames[0];
-      auto lastFrame = frames[1];
+      const auto frames = parse_ref_frame_invalidation(payload);
+      if (!frames) {
+        BOOST_LOG(warning) << "type [IDX_INVALIDATE_REF_FRAMES]: payload of "sv << payload.size() << " bytes is too short; requesting an IDR frame"sv;
+        session->video.idr_events->raise(true);
+        return;
+      }
+      auto [firstFrame, lastFrame] = *frames;
 
       BOOST_LOG(debug)
         << "type [IDX_INVALIDATE_REF_FRAMES]"sv << std::endl

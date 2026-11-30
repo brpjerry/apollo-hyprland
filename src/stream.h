@@ -37,6 +37,15 @@ namespace stream {
   std::pair<std::int64_t, std::int64_t> merge_ref_frame_invalidation(const std::optional<std::pair<std::int64_t, std::int64_t>> &pending, std::pair<std::int64_t, std::int64_t> report);
 
   /**
+   * @brief Read the first and last lost frame of a client's reference-frame invalidation report.
+   * @details The two frame numbers are little-endian 64-bit integers at any alignment in the payload.
+   *
+   * @param payload Control message payload after the packet type.
+   * @return First and last lost frame, or std::nullopt when the payload is shorter than two frame numbers.
+   */
+  std::optional<std::pair<std::int64_t, std::int64_t>> parse_ref_frame_invalidation(std::string_view payload);
+
+  /**
    * @brief Stream configuration shared by capture and network senders.
    */
   struct config_t {

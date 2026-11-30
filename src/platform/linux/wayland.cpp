@@ -740,9 +740,8 @@ namespace wl {
   void dmabuf_t::create_and_copy_shm(zwlr_screencopy_frame_v1 *frame) {
     auto needed = shm_buffer_size(shm_info.format, shm_info.width, shm_info.height, shm_info.stride);
     if (!needed) {
-      // A format this capture can't convert (e.g. RGB565), or a size no wl_shm pool can hold. On a capture that never
-      // worked a reopened display would be offered the same, so it stops; one that worked (e.g. a dma-buf stream whose
-      // copy just failed) reopens and can get its dma-bufs back.
+      // A format this capture can't convert (e.g. RGB565), or a size no wl_shm pool can hold. mismatch_status() decides
+      // whether a reopen can recover.
       BOOST_LOG(error) << "[wayland] Unusable SHM buffer: format 0x"sv << std::hex << shm_info.format << std::dec << ", "sv
                        << shm_info.width << 'x' << shm_info.height << " stride "sv << shm_info.stride;
       zwlr_screencopy_frame_v1_destroy(frame);

@@ -40,6 +40,7 @@ namespace stream {
   void spawn_client_commands(const std::list<crypto::command_entry_t> &cmd_list, std::string_view kind);
   bool test_receive_ping_endpoints(bool session_id_pings);
   std::pair<std::int64_t, std::int64_t> merge_ref_frame_invalidation(const std::optional<std::pair<std::int64_t, std::int64_t>> &pending, std::pair<std::int64_t, std::int64_t> report);
+  std::optional<std::pair<std::int64_t, std::int64_t>> parse_ref_frame_invalidation(std::string_view payload);
 
   namespace fec {
     /**
@@ -84,6 +85,22 @@ TEST(StreamRefFrameInvalidationTests, ASecondLossReportKeepsTheFirstPendingRange
 /**
  * @brief Preserve the 8-bit shard limits for disabled, default, and maximum FEC.
  */
+// Bugs caught: 0, False positives: 0
+TEST(StreamRefFrameInvalidationTests, ParsesUnalignedLittleEndianFrameNumbers) {
+  // One leading byte puts both frame numbers off an 8-byte boundary, as after the packet type on the wire.
+  const std::array<unsigned char, 17> wire {0xff, 0x0a, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x01, 0, 0, 0, 0, 0, 0};
+  const std::string_view payload {reinterpret_cast<const char *>(wire.data()) + 1, 16};
+  EXPECT_EQ(stream::parse_ref_frame_invalidation(payload), (std::pair<std::int64_t, std::int64_t> {10, 0x102}));
+}
+
+// Bugs caught: 0, False positives: 0
+TEST(StreamRefFrameInvalidationTests, RejectsAPayloadShorterThanTwoFrameNumbers) {
+  const std::array<char, 16> wire {};
+  EXPECT_EQ(stream::parse_ref_frame_invalidation({wire.data(), 15}), std::nullopt);
+  EXPECT_EQ(stream::parse_ref_frame_invalidation({}), std::nullopt);
+  EXPECT_TRUE(stream::parse_ref_frame_invalidation({wire.data(), 16}));
+}
+
 TEST(StreamFecTests, PreservesVideoShardLimits) {
   EXPECT_EQ(stream::fec::max_data_shards(0), 255);
   EXPECT_EQ(stream::fec::max_data_shards(20), 212);
