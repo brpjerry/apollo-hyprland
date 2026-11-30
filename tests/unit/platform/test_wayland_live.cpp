@@ -5,8 +5,9 @@
  *          APOLLO-TEST-* outputs), with wlr-screencopy or ext-image-copy-capture.
  *          Set APOLLO_TEST_EXPECT_OUTPUTS to a comma separated list of output names that must be present.
  *          Set APOLLO_TEST_BENCHMARK=1 to measure capture rates of a 3840x2160@120 headless output.
- *          Set APOLLO_TEST_SHARED_RUNNER (to any value, including 0 or empty) on a shared machine (CI) to reduce the
- *          rate bounds of the fractional refresh test to a stall check; unset it for the default bounds.
+ *          Set APOLLO_TEST_SHARED_RUNNER (to any value, including 0 or empty) on a shared machine (CI): the fractional
+ *          refresh test then skips its steady-rate check and only requires 20 fps delivered. The delivered-rate ceiling
+ *          and the APOLLO_TEST_BENCHMARK bounds still apply.
  */
 #include "../../tests_common.h"
 
@@ -728,9 +729,9 @@ TEST_P(WlrCaptureLiveTest, FractionalRefreshOutputIsCapturedAtItsRate) {
   constexpr int frames = 490;
   std::vector<std::chrono::steady_clock::time_point> pushed;
   pushed.reserve(frames);
-  // A shared CI runner renders through vkms on a CPU it shares: under load, readback there takes longer than a refresh
-  // and the stream drops to every other one (32.8 fps delivered, with the same code that delivers 59.9 fps on a quieter
-  // run). There the rates only check for a stall; at its 20 fps floor, 490 frames take up to 25 s.
+  // On a shared CI runner (vkms on a shared CPU) the median interval between pushes reached 33 ms, every other refresh
+  // (32.8 fps delivered, with the same code that delivers 59.9 fps on a quieter run). There the rates only check for a
+  // stall; at its 20 fps floor, 490 frames take about 24.5 s.
   const bool shared_runner = std::getenv("APOLLO_TEST_SHARED_RUNNER") != nullptr;
   auto run = run_capture(*disp, GetParam(), frames, shared_runner ? 30s : 15s, true, false, [&](int) {
     pushed.push_back(std::chrono::steady_clock::now());
@@ -753,7 +754,8 @@ TEST_P(WlrCaptureLiveTest, FractionalRefreshOutputIsCapturedAtItsRate) {
   }
   const auto outliers = intervals_ms.size() - static_cast<std::size_t>(steady);
   // 60 fps is 16.667 ms, 59.94 fps 16.683 ms: the mean of ~480 intervals tells them apart.
-  const double fps = 1000.0 * steady / steady_sum_ms;
+  // No steady interval at all (a run at exactly every other refresh) leaves no steady rate: 0 fails the bounds below.
+  const double fps = steady ? 1000.0 * steady / steady_sum_ms : 0.0;
   std::ranges::sort(intervals_ms);
   const double p01 = intervals_ms[intervals_ms.size() / 100];
   const double p50 = intervals_ms[intervals_ms.size() / 2];
