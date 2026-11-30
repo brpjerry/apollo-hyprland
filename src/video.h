@@ -847,6 +847,44 @@ namespace video {
   config_t resolve_dynamic_range(const encoder_t &encoder, config_t config);
 
   /**
+   * @brief Ends a capture that keeps reinitializing without ever producing a frame.
+   * @details A backend that fails the same way after every reopen (e.g. a PipeWire stream that rejects the only
+   *          buffer type it is offered) would otherwise reopen forever. Any captured frame starts the count again, so
+   *          a stream that works between reinitializations (output changes, HDR switches) is never stopped.
+   */
+  class reinit_budget_t {
+  public:
+    /**
+     * @brief Create a budget.
+     *
+     * @param limit Reinitializations in a row without a frame that are still allowed.
+     */
+    explicit reinit_budget_t(int limit):
+        limit {limit} {
+    }
+
+    /**
+     * @brief Record a captured frame: the capture works, so the count starts again.
+     */
+    void frame_captured() {
+      reinits = 0;
+    }
+
+    /**
+     * @brief Count a reinitialization.
+     *
+     * @return False when the capture has reinitialized more than `limit` times in a row without a frame.
+     */
+    bool allow_reinit() {
+      return ++reinits <= limit;
+    }
+
+  private:
+    int limit;
+    int reinits = 0;
+  };
+
+  /**
    * @brief Clear all published encoder probe results.
    */
   void reset_encoder_probe_results();

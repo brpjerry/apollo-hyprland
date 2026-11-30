@@ -2099,10 +2099,17 @@ namespace video {
     platf::set_thread_name("video::capture");
     platf::adjust_thread_priority(platf::thread_priority_e::critical);
 
+    // Five reopens in a row without a single frame: the backend fails the same way every time.
+    reinit_budget_t reinit_budget {5};
+
     while (capture_ctx_queue->running()) {
       bool artificial_reinit = false;
 
-      auto push_captured_image_callback = [&capture_ctxs, &capture_ctx_queue, &switch_display_event, &applied_display_generation, &artificial_reinit, &pinned_display](std::shared_ptr<platf::img_t> &&img, bool frame_captured) {
+      auto push_captured_image_callback = [&capture_ctxs, &capture_ctx_queue, &switch_display_event, &applied_display_generation, &artificial_reinit, &pinned_display, &reinit_budget](std::shared_ptr<platf::img_t> &&img, bool frame_captured) {
+        if (frame_captured && img) {
+          reinit_budget.frame_captured();
+        }
+
         KITTY_WHILE_LOOP(auto capture_ctx = std::begin(capture_ctxs), capture_ctx != std::end(capture_ctxs), {
           if (!capture_ctx->images->running()) {
             capture_ctx = capture_ctxs.erase(capture_ctx);
@@ -2140,7 +2147,9 @@ namespace video {
 
       auto status = disp->capture(push_captured_image_callback, pull_free_image_callback, &display_cursor);
 
-      if (artificial_reinit && status != platf::capture_e::capture_error) {
+      // A display switch reinitializes on purpose; only the backend's own reinitializations use up the budget.
+      const bool switching_display = artificial_reinit && status != platf::capture_e::capture_error;
+      if (switching_display) {
         status = platf::capture_e::reinit;
 
         artificial_reinit = false;
@@ -2149,6 +2158,10 @@ namespace video {
       switch (status) {
         case platf::capture_e::reinit:
           {
+            if (!switching_display && !reinit_budget.allow_reinit()) {
+              BOOST_LOG(error) << "Capture reinitialized 5 times in a row without producing a frame; stopping it"sv;
+              return;
+            }
             reinit_event.raise(true);
 
             // Some classes of images contain references to the display --> display won't delete unless img is deleted

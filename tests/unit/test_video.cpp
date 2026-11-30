@@ -754,3 +754,20 @@ TEST_F(FrameTimestampQueueTest, ConsumesEntriesOnce) {
   EXPECT_EQ(ts(1), video::match_frame_timestamp(queue, 1));
   EXPECT_EQ(std::nullopt, video::match_frame_timestamp(queue, 1));
 }
+
+// Bugs caught: 0, False positives: 0
+TEST(VideoReinitBudgetTest, StopsOnlyAfterReinitializingWithoutAFrameTooOften) {
+  video::reinit_budget_t budget {5};
+  // A backend that fails the same way after every reopen (e.g. a rejected PipeWire offer).
+  for (int x = 0; x < 5; ++x) {
+    EXPECT_TRUE(budget.allow_reinit()) << x;
+  }
+  EXPECT_FALSE(budget.allow_reinit());
+
+  // A stream that captures between reinitializations (output changes, HDR switches) is never stopped.
+  video::reinit_budget_t working {5};
+  for (int x = 0; x < 20; ++x) {
+    working.frame_captured();
+    EXPECT_TRUE(working.allow_reinit()) << x;
+  }
+}

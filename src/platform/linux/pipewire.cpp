@@ -1132,13 +1132,6 @@ namespace pipewire {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
         timeout_ms -= 10;
       }
-      // Memory buffers were all that could be offered, and PipeWire didn't take them: reopening would offer the same,
-      // so fail once instead of reinitializing the stream over and over.
-      if (memory_buffers_only && (negotiated_w <= 0 || negotiated_h <= 0 || shared_state->stream_dead.load())) {
-        BOOST_LOG(error) << "[pipewire] The stream did not accept memory buffers, and DMA-BUF is unavailable"sv;
-        return -1;
-      }
-
       // Set width and height to the values negotiated by pipewire
       if (negotiated_w > 0 && negotiated_h > 0 && (negotiated_w != width || negotiated_h != height)) {
         width = negotiated_w;
@@ -1506,7 +1499,6 @@ namespace pipewire {
         // make_display() only accepts displays that can import dma-bufs; memory buffers need none of that.
         BOOST_LOG(info) << "[pipewire] DMA-BUF unavailable, using memory buffers"sv;
         n_dmabuf_infos = 0;
-        memory_buffers_only = true;
         return 0;
       }
 
@@ -1552,7 +1544,6 @@ namespace pipewire {
     wl::display_t wl_display;
     std::array<struct dmabuf_format_info_t, MAX_DMABUF_FORMATS> dmabuf_infos;
     int n_dmabuf_infos {};
-    bool memory_buffers_only {false};  ///< No EGL display for dma-bufs: only memory buffers can be offered.
     bool display_is_nvidia = false;  // Track if display GPU is NVIDIA
     std::chrono::nanoseconds delay;
     std::optional<std::uint64_t> last_pts {};
