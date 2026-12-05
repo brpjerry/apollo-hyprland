@@ -42,7 +42,7 @@ on:
         default: false
 
 concurrency:
-  group: "${{ github.workflow }}-${{ github.ref }}"
+  group: "${{ github.workflow }}-${{ inputs.release-mode && github.run_id || github.ref }}"
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -50,18 +50,18 @@ jobs:
     name: Arch package
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    outputs:
+      commit: ${{ steps.checkout.outputs.commit }}
     steps:
       # makepkg clones this checkout via git-local, so it needs the full history of the commit; it fetches the
       # lizardbyte-common submodule itself, and CMake fetches the other dependencies with CPM (package-lock.cmake).
       - name: Checkout repository
+        id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
           fetch-depth: 0
           persist-credentials: false
-
-      - name: Lint packaging scripts
-        run: shellcheck scripts/ci/arch-check.sh
 
       - name: Build Arch Linux package
         uses: brpjerry/workflows/actions/arch-build@087c3641dcdb1bdb30f7f7c556433b45c75442eb
@@ -103,8 +103,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.release-mode && github.sha || needs.package.outputs.commit }}
           persist-credentials: false
+
+      - name: Lint packaging scripts
+        run: shellcheck scripts/ci/arch-check.sh
 
       - name: Download built package artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -137,7 +140,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ needs.package.outputs.commit }}
           persist-credentials: false
 
       - name: Download test binary

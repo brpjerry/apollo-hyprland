@@ -87,7 +87,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-arch
-          path: artifacts
+          path: ${{ runner.temp }}/release-assets
 
       - name: Publish GitHub Release
         uses: brpjerry/workflows/actions/publish-release@087c3641dcdb1bdb30f7f7c556433b45c75442eb
@@ -95,7 +95,7 @@ jobs:
           tag: ${{ needs.preflight.outputs.tag }}
           commit: ${{ needs.preflight.outputs.commit }}
           title: apollo-hyprland ${{ needs.preflight.outputs.tag }}
-          files-dir: artifacts
+          files-dir: ${{ runner.temp }}/release-assets
           notes-file: ${{ needs.preflight.outputs.notes-file }}
           prerelease: ${{ needs.preflight.outputs.prerelease }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
