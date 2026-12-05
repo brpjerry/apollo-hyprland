@@ -134,6 +134,8 @@ NVENC support is built in and needs only the NVIDIA driver (`nvidia-utils`), not
 cd packaging/linux/Arch
 makepkg -si
 ```
+For an Arch-only rebuild tag such as `v0.4.8.2-2`, check out that tag, set `pkgrel=2` in your local copy of the
+`PKGBUILD`, and run `_ref=tag=v0.4.8.2-2 makepkg -si` to build the same source revision and package release as CI.
 
 ##### Uninstall
 ```bash
