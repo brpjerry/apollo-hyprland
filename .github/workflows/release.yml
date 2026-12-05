@@ -1,55 +1,101 @@
 ---
-# Publishes a GitHub release for a pushed tag v<pkgver>: builds and checks the Arch package with ci.yml, then attaches
-# apollo-hyprland-<pkgver>-<pkgrel>-x86_64.pkg.tar.zst and SHA256SUMS. The tag must match pkgver in
-# packaging/linux/Arch/PKGBUILD (the package bridge requires tag = "v" + pkgver).
+# Publishes a GitHub release for a pushed tag v<pkgver> (or an Arch-only rebuild tag v<pkgver>-<pkgrel> with
+# pkgrel >= 2): validates the tag against packaging/linux/Arch/PKGBUILD, builds and checks the Arch package via
+# ci.yml, and atomically publishes the package + unified SHA256SUMS.
 name: Release
+
 permissions:
   contents: read
 
 on:
   push:
     tags:
-      - "v*"
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build and publish (e.g. v0.4.8.2 or v0.4.8.2-2)
+        type: string
+        required: true
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
-  check_tag:
-    name: Check tag
+  preflight:
+    name: Preflight
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.preflight.outputs.tag }}
+      commit: ${{ steps.preflight.outputs.commit }}
+      version: ${{ steps.preflight.outputs.version }}
+      pkgver: ${{ steps.preflight.outputs.pkgver }}
+      pkgrel: ${{ steps.preflight.outputs.pkgrel }}
+      arch-only: ${{ steps.preflight.outputs.arch-only }}
+      prerelease: ${{ steps.preflight.outputs.prerelease }}
+      notes-file: ${{ steps.preflight.outputs.notes-file }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Checkout tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.sha }}
+          persist-credentials: false
 
-      - name: Tag matches pkgver
-        run: |
-          pkgver="$(sed -n 's/^pkgver=//p' packaging/linux/Arch/PKGBUILD)"
-          if [[ "$GITHUB_REF_NAME" != "v$pkgver" ]]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match pkgver $pkgver in packaging/linux/Arch/PKGBUILD"
-            exit 1
-          fi
+      - name: Run preflight
+        id: preflight
+        uses: brpjerry/workflows/actions/preflight@087c3641dcdb1bdb30f7f7c556433b45c75442eb
+        with:
+          tag: ${{ inputs.tag || github.ref_name }}
+          manifest-path: packaging/linux/Arch/PKGBUILD
+          manifest-format: pkgbuild
+          pkgbuild-path: packaging/linux/Arch/PKGBUILD
+          allow-pkgrel-override: 'true'
 
   build:
-    name: Build
-    needs: check_tag
+    name: Build and check
+    needs: preflight
     uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.preflight.outputs.commit }}
+      pkgver: ${{ needs.preflight.outputs.pkgver }}
+      pkgrel: ${{ needs.preflight.outputs.pkgrel }}
+      release-mode: true
 
-  release:
+  publish:
     name: Publish release
-    needs: build
+    needs:
+      - preflight
+      - build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
+    concurrency:
+      group: publish-${{ needs.preflight.outputs.tag }}
+      cancel-in-progress: false
     steps:
-      - name: Download package
-        uses: actions/download-artifact@v4
+      - name: Checkout tag for release notes
+        if: needs.preflight.outputs.notes-file != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: arch-package
-          path: dist
+          ref: ${{ needs.preflight.outputs.commit }}
+          persist-credentials: false
 
-      - name: Create release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          cd dist
-          sha256sum -c SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "$GITHUB_REF_NAME" --generate-notes ./*.pkg.tar.zst SHA256SUMS
+      - name: Download release artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-arch
+          path: artifacts
+
+      - name: Publish GitHub Release
+        uses: brpjerry/workflows/actions/publish-release@087c3641dcdb1bdb30f7f7c556433b45c75442eb
+        with:
+          tag: ${{ needs.preflight.outputs.tag }}
+          commit: ${{ needs.preflight.outputs.commit }}
+          title: apollo-hyprland ${{ needs.preflight.outputs.tag }}
+          files-dir: artifacts
+          notes-file: ${{ needs.preflight.outputs.notes-file }}
+          prerelease: ${{ needs.preflight.outputs.prerelease }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
