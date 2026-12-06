@@ -6,6 +6,8 @@ name: Release
 
 permissions:
   contents: read
+  actions: read
+  pull-requests: read
 
 on:
   push:
@@ -17,6 +19,11 @@ on:
         description: Existing tag to build and publish (e.g. v0.4.8.2 or v0.4.8.2-2)
         type: string
         required: true
+      run-ci:
+        description: Force compiling unit tests and running makepkg check() even on minor, patch, or Arch rebuild tags
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: release-${{ inputs.tag || github.ref_name }}
@@ -25,11 +32,12 @@ concurrency:
 jobs:
   preflight:
     name: Preflight
-    uses: brpjerry/workflows/.github/workflows/release-preflight.yml@be3d609ba3bac242ce7d7badbd2eed3fb5e75e22
+    uses: brpjerry/workflows/.github/workflows/release-preflight.yml@6988ee9056ebf0b152e20ad6b1327476c2768080
     with:
       dispatch-tag: ${{ inputs.tag }}
       pkgbuild-path: packaging/linux/Arch/PKGBUILD
       allow-pkgrel-override: true
+      force-ci: ${{ inputs.run-ci == true }}
 
   build:
     name: Build and check
@@ -40,6 +48,7 @@ jobs:
       pkgver: ${{ needs.preflight.outputs.pkgver }}
       pkgrel: ${{ needs.preflight.outputs.pkgrel }}
       release-mode: true
+      skip-ci: ${{ needs.preflight.outputs.skip-ci == 'true' }}
 
   publish:
     name: Publish release
@@ -48,7 +57,7 @@ jobs:
       - build
     permissions:
       contents: write
-    uses: brpjerry/workflows/.github/workflows/release-publish.yml@be3d609ba3bac242ce7d7badbd2eed3fb5e75e22
+    uses: brpjerry/workflows/.github/workflows/release-publish.yml@6988ee9056ebf0b152e20ad6b1327476c2768080
     with:
       tag: ${{ needs.preflight.outputs.tag }}
       commit: ${{ needs.preflight.outputs.commit }}

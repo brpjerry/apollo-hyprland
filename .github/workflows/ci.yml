@@ -41,6 +41,10 @@ on:
         description: Whether this run is building release artifacts
         type: boolean
         default: false
+      skip-ci:
+        description: Skip compiling C++ unit tests and running makepkg check() (used by release.yml on minor/patch/rebuild tags)
+        type: boolean
+        default: false
 
 concurrency:
   group: "${{ github.workflow }}-${{ (inputs.release-mode || github.event_name == 'workflow_dispatch') && github.run_id || github.ref }}"
@@ -49,19 +53,20 @@ concurrency:
 jobs:
   package:
     name: Arch package
-    uses: brpjerry/workflows/.github/workflows/arch-package.yml@be3d609ba3bac242ce7d7badbd2eed3fb5e75e22
+    uses: brpjerry/workflows/.github/workflows/arch-package.yml@6988ee9056ebf0b152e20ad6b1327476c2768080
     with:
       ref: ${{ inputs.ref }}
       pkgbuild-dir: packaging/linux/Arch
       source-mode: git-local
       fetch-depth: 0
       free-disk-space: true
-      makepkg-env: _run_unit_tests=true
-      export-paths: ${{ !inputs.release-mode && 'src/build/tests/test_sunshine:test_sunshine' || '' }}
-      extra-artifact-name: ${{ !inputs.release-mode && 'test-sunshine' || '' }}
-      extra-artifact-path: ${{ !inputs.release-mode && 'test_sunshine' || '' }}
+      makepkg-env: ${{ !inputs.skip-ci && '_run_unit_tests=true' || '' }}
+      export-paths: ${{ !inputs.release-mode && !inputs.skip-ci && 'src/build/tests/test_sunshine:test_sunshine' || '' }}
+      extra-artifact-name: ${{ !inputs.release-mode && !inputs.skip-ci && 'test-sunshine' || '' }}
+      extra-artifact-path: ${{ !inputs.release-mode && !inputs.skip-ci && 'test_sunshine' || '' }}
       pkgver: ${{ inputs.pkgver }}
       pkgrel: ${{ inputs.pkgrel }}
+      nocheck: ${{ inputs.skip-ci == true }}
       check-script: scripts/ci/arch-check.sh
       check-source-revision: false
       release-mode: ${{ inputs.release-mode == true }}
@@ -77,7 +82,7 @@ jobs:
   live_hyprland:
     name: Live Hyprland tests (headless)
     needs: [package]
-    if: ${{ !inputs.release-mode }}
+    if: ${{ !inputs.release-mode && !inputs.skip-ci }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     continue-on-error: true
