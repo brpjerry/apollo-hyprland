@@ -43,7 +43,7 @@ on:
         default: false
 
 concurrency:
-  group: "${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}"
+  group: "${{ github.workflow }}-${{ (inputs.release-mode || github.event_name == 'workflow_dispatch') && github.run_id || github.ref }}"
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
