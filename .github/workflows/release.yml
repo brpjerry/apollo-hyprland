@@ -55,3 +55,4 @@ jobs:
       title: apollo-hyprland ${{ needs.preflight.outputs.tag }}
       notes-file: ${{ needs.preflight.outputs.notes-file }}
       prerelease: ${{ needs.preflight.outputs.prerelease == 'true' }}
+      mark-latest: ${{ needs.preflight.outputs.is-arch-rebuild != 'true' }}

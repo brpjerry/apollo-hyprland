@@ -54,19 +54,19 @@ jobs:
       ref: ${{ inputs.ref }}
       pkgbuild-dir: packaging/linux/Arch
       source-mode: git-local
-      submodules: recursive
       fetch-depth: 0
       free-disk-space: true
       makepkg-env: _run_unit_tests=true
-      export-paths: ${{ inputs.release-mode && '' || 'src/build/tests/test_sunshine:test_sunshine' }}
-      extra-artifact-name: ${{ inputs.release-mode && '' || 'test-sunshine' }}
-      extra-artifact-path: ${{ inputs.release-mode && '' || 'test_sunshine' }}
+      export-paths: ${{ !inputs.release-mode && 'src/build/tests/test_sunshine:test_sunshine' || '' }}
+      extra-artifact-name: ${{ !inputs.release-mode && 'test-sunshine' || '' }}
+      extra-artifact-path: ${{ !inputs.release-mode && 'test_sunshine' || '' }}
       pkgver: ${{ inputs.pkgver }}
       pkgrel: ${{ inputs.pkgrel }}
       check-script: scripts/ci/arch-check.sh
       check-source-revision: false
       release-mode: ${{ inputs.release-mode == true }}
-      timeout-minutes: 60
+      write-ci-checksums: true
+      timeout-minutes: 120
 
   # Runs the *LiveTest suites against a private headless Hyprland (scripts/hyprland/test-live.sh).
   # Hyprland 0.57 cannot run without a DRM device, even with only headless outputs, and the runners have no GPU, so this
