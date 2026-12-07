@@ -4,8 +4,8 @@
 #   _source="git+file://$PWD" _ref="commit=$(git rev-parse HEAD)" makepkg
 # _run_unit_tests=true also builds the unit tests and runs them in check().
 #
-# The release version is pkgver: bump it here before tagging, and tag the release v$pkgver
-# (.github/workflows/release.yml refuses a tag that does not match).
+# Tag a new upstream version v$pkgver. For an Arch-only rebuild, tag v$pkgver-<pkgrel> with pkgrel >= 2;
+# release CI stamps that pkgrel into its copy of this recipe.
 #
 # build() needs network access: CMake fetches the pinned dependencies in package-lock.cmake with CPM (including
 # the Apollo patches in patches/) and the prebuilt FFmpeg from LizardByte/build-deps. Boost, Wayland protocols and
