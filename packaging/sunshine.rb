@@ -448,7 +448,7 @@ class Sunshine < Formula
 
   service do
     run [opt_bin/"sunshine", "~/.config/sunshine/sunshine.conf"] if OS.mac?
-    name linux: "app-@PROJECT_FQDN@" if OS.linux?
+    name linux: "sunshine" if OS.linux?
   end
 
   post_install_steps do
