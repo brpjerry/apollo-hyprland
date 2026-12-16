@@ -31,7 +31,30 @@ post_install() {
   do_udev_reload
 }
 
+# 0.4.8.2-1 named the user unit app-dev.lizardbyte.app.Sunshine.service; it is sunshine.service again, as in
+# upstream Apollo. An enable under the old name leaves links in the user's unit directory that now point nowhere, and
+# the old sunshine.service alias link would hide the new unit. Only report them: they belong to the user.
+note_old_unit_links() {
+  local link found=0
+  for link in /home/*/.config/systemd/user/app-dev.lizardbyte.app.Sunshine.service \
+              /home/*/.config/systemd/user/*.wants/app-dev.lizardbyte.app.Sunshine.service \
+              /home/*/.config/systemd/user/sunshine.service; do
+    [ -L "$link" ] || continue
+    case "$(readlink "$link")" in
+      *app-dev.lizardbyte.app.Sunshine.service) ;;
+      *) continue ;;
+    esac
+    [ "$found" = 1 ] || echo "The Apollo user unit is now sunshine.service. Remove these links and enable it again:"
+    found=1
+    echo "  $link"
+  done
+  if [ "$found" = 1 ]; then
+    echo "  then, as that user: systemctl --user daemon-reload && systemctl --user enable --now sunshine"
+  fi
+}
+
 post_upgrade() {
   do_setcap
   do_udev_reload
+  note_old_unit_links
 }

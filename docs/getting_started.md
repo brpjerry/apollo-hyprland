@@ -535,12 +535,12 @@ sudo setcap -r $(readlink -f $(which sunshine))
 
 **Start once**
 ```bash
-systemctl --user start app-dev.lizardbyte.app.Sunshine
+systemctl --user start sunshine
 ```
 
 **Start on login**
 ```bash
-systemctl --user --now enable app-dev.lizardbyte.app.Sunshine
+systemctl --user --now enable sunshine
 ```
 
 The user service is part of `graphical-session.target`: it starts once the desktop session is up and stops when it

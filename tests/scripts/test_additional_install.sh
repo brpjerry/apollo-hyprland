@@ -46,7 +46,7 @@ EOF
 
 cat > "$test_root/bin/cp" <<'EOF'
 #!/bin/sh
-[ "$1" = /app/share/sunshine/systemd/user/app-dev.lizardbyte.app.Sunshine.service ] || exit 1
+[ "$1" = /app/share/sunshine/systemd/user/sunshine.service ] || exit 1
 exec /bin/cp "$TEST_ROOT/fixtures/service" "$2"
 EOF
 
@@ -123,5 +123,5 @@ fi
 if [ -e "$test_root/substitution-ran" ] || [ -e "$test_root/backtick-ran" ]; then
   fail 'File contents were executed as shell commands.'
 fi
-cmp "$test_root/fixtures/service" "$test_home/.config/systemd/user/app-dev.lizardbyte.app.Sunshine.service" || fail 'User service was not installed.'
+cmp "$test_root/fixtures/service" "$test_home/.config/systemd/user/sunshine.service" || fail 'User service was not installed.'
 printf 'Flatpak installer scenario passed: %s\n' "$scenario"
